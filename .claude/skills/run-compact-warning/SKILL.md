@@ -99,6 +99,62 @@ The screen then has the toast at the top right and the status line under the pro
 .claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'Compacted' --timeout 150
 ```
 
+### Compact now
+
+`/compact-warning now` asks Claude for a proposal at once. Give the session a small task
+first, one that does not mention the mod. Start it with `--rows 80`, so that the command's
+answer still shows above the long `/compact` line.
+
+```bash
+.claude/skills/run-compact-warning/driver.py --dir "$D" send 'What is the capital of Finland? Reply with one word.'
+.claude/skills/run-compact-warning/driver.py --dir "$D" key enter
+.claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'Helsinki' --timeout 90
+.claude/skills/run-compact-warning/driver.py --dir "$D" send '/compact-warning now'
+.claude/skills/run-compact-warning/driver.py --dir "$D" key enter
+.claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'Ready to compact at|❯ /compact ' --timeout 150
+```
+
+The screen then shows, in order: the command's answer, `› Prompt from the compact-warning
+plugin` with the mod's request, Claude's call of `propose_compact`, and `/compact
+<instructions>` in the prompt box:
+
+```text
+❯ /compact-warning now
+  ⎿  compact-warning: Asked Claude to write down its state and propose a compaction. When its turn ends, the /compact line comes
+     into the prompt box.
+› Prompt from the compact-warning plugin
+❯ [compact-warning] The user ran /compact-warning now: they want to compact this conversation now. …
+```
+
+Run it again with the proposal fresh: the prompt box is filled at once, with no model turn.
+
+```bash
+.claude/skills/run-compact-warning/driver.py --dir "$D" key ctrl-c
+.claude/skills/run-compact-warning/driver.py --dir "$D" send '/compact-warning now'
+.claude/skills/run-compact-warning/driver.py --dir "$D" key enter
+.claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'Ready to compact: the /compact line'
+```
+
+To check that the mod's `prompt.submit` hook heard its own prompt, give Claude the flag
+`--debug-file` after the `--` of `start`:
+
+```bash
+.claude/skills/run-compact-warning/driver.py --dir "$D" start --rows 80 -- --strict-mcp-config --debug-file "$D/debug.log"
+```
+
+The log then has `compact-warning@inline: prompt.submit nested in compact-warning#<n>`.
+
+### See the help list
+
+```bash
+.claude/skills/run-compact-warning/driver.py --dir "$D" send '/compact-warning help'
+.claude/skills/run-compact-warning/driver.py --dir "$D" key enter
+.claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'this list'
+```
+
+The terminal draws its two markdown tables as boxed tables. To see how they wrap on a
+narrow terminal, start the session with `start --columns 80`.
+
 ### Put the settings back
 
 A setting you change stays in the mod's store for later runs. Before `stop`:
@@ -116,6 +172,9 @@ The report needs no model call and no driver. It shows the limit and where the n
 ```bash
 CLAUDE_CODE_PLUGIN_DIRS="$PWD" claude -p "/compact-warning" --model haiku --no-session-persistence --strict-mcp-config
 ```
+
+`/compact-warning now` needs a terminal session. Under `claude -p`, Claude Code refuses the
+mod's request to Claude, and the command answers `Could not ask Claude for a proposal`.
 
 For a small window, where auto-compaction fires at 167k tokens:
 
@@ -176,7 +235,8 @@ CLAUDE_CONFIG_DIR="$D/config" claude plugin list
   "Ready to compact" row shows.
 - **`wait --for` reads the whole screen as one text.** `$` matches only at its end, so
   match on a phrase, not on the end of a line. Pick a phrase that only the thing you wait
-  for has: the toast says "Ready to compact." and the row says "Ready to compact at".
+  for has: the toast starts "Ready to compact:" when it filled the prompt box, or "Ready to
+  compact." when a draft stayed, and the row says "Ready to compact at".
 - **The screen can come out garbled** after a compaction or a long answer: the emulator
   does not follow every redraw of Claude Code. `wait` asks for a full redraw every two
   seconds while nothing matches. Before a `show`, press `key ctrl-l` yourself.

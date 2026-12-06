@@ -354,9 +354,14 @@ test('/compact-warning changes a setting for every session, and puts the default
     'look for a good breakpoint',
   )
 
+  // A refusal keeps its sentence, then the help list with the values in force.
   const refused = await $.command.run({ ...STATUS_COMMAND, args: 'stop 80' })
-  expect(refused.text).toContain('Give stop a percentage such as 80%, or a token count such as 250k.')
-  expect(refused.text).toContain('/compact-warning reset')
+  expect(refused.text).toMatch(
+    /^Give stop a percentage such as 80%, or a token count such as 250k\.\n\nUsage: `\/compact-warning \[project\] <setting> <value>`\n/,
+  )
+  expect(refused.text).toContain('\n| warn | 250k | 80% | first nudge')
+  expect(refused.text).toContain('\n| stop | 300k | 88% | second nudge')
+  expect(refused.text).toContain("\n| `/compact-warning reset` | put this machine's settings back to the defaults |\n")
 
   const reset = await $.command.run({ ...STATUS_COMMAND, args: 'reset' })
   expect(reset.text).toContain('Put the settings back to their defaults.')
@@ -375,8 +380,7 @@ test('a project change holds at once in this session, and the report shows it', 
     [
       'Settings: warn 80%, stop 300k, reserve 30k, unattended off, subagents on',
       'Set for this project: stop 300k',
-      'To change one: /compact-warning stop 300k',
-      'For this project only: /compact-warning project stop 300k',
+      'Settings and commands: /compact-warning help',
       'Claude Code:',
     ].join('\n'),
   )
@@ -443,7 +447,7 @@ test("a folder around the project applies, and the project's own setting wins ov
       'Settings: warn 70%, stop 300k, reserve 30k, unattended on, subagents on',
       'Set for /work: stop 400k, unattended on',
       'Set for this project: stop 300k',
-      'To change one: /compact-warning stop 300k',
+      'Settings and commands: /compact-warning help',
     ].join('\n'),
   )
 })
@@ -462,7 +466,7 @@ test("project reset removes only the project's own settings", async ($, on) => {
   const reset = await $.command.run({ ...STATUS_COMMAND, args: 'project reset' })
   expect(reset.text).toContain("Removed this project's settings.\n\nHealth: working")
   expect(reset.text).toContain(
-    'Settings: warn 80%, stop 88%, reserve 30k, unattended on, subagents on\nSet for /work: unattended on\nTo change one',
+    'Settings: warn 80%, stop 88%, reserve 30k, unattended on, subagents on\nSet for /work: unattended on\nSettings and commands',
   )
 
   const again = await $.command.run({ ...STATUS_COMMAND, args: 'project reset' })
@@ -540,14 +544,161 @@ test('a session whose root cannot be read uses the machine settings, and refuses
   const report = await $.command.run(STATUS_COMMAND)
   expect(report.text).toContain('Health: working')
   expect(report.text).toContain(
-    'Settings: warn 80%, stop 88%, reserve 30k, unattended on, subagents on\nTo change one: /compact-warning stop 300k\nClaude Code:',
+    'Settings: warn 80%, stop 88%, reserve 30k, unattended on, subagents on\nSettings and commands: /compact-warning help\nClaude Code:',
   )
 
   const refused = await $.command.run({ ...STATUS_COMMAND, args: 'project stop 300k' })
-  expect(refused.text).toContain(
-    'This session has no project folder, so it has no settings of its own.\n\nSettings:\n/compact-warning warn 80%',
+  expect(refused.text).toMatch(
+    /^This session has no project folder, so it has no settings of its own\.\n\nUsage: `\/compact-warning \[project\] <setting> <value>`\n/,
   )
+  expect(refused.text).toContain('\n| unattended | on | off | on: compact without asking |\n')
   expect(refused.text).not.toContain('Health:')
+
+  // The help list needs no project.
+  const help = await $.command.run({ ...STATUS_COMMAND, args: 'project help' })
+  expect(help.text).toMatch(/^Usage: `\/compact-warning \[project\] <setting> <value>`\n/)
+})
+
+test('help prints the help list with the values in force here, and no report', async ($, on) => {
+  mock.clock(on)
+  world(on, { tokens: at(12), settings: { warn: percent(70) }, store: { [`settings:${PROJECT}`]: { stop: percent(65) } } })
+  await $.session.start(START)
+
+  for (const args of ['help', '--help', '-h', '?']) {
+    const help = await $.command.run({ ...STATUS_COMMAND, args })
+
+    expect(help.text).toMatch(/^Usage: `\/compact-warning \[project\] <setting> <value>`\n/)
+    expect(help.text).toContain(
+      [
+        '| Setting | Now | Default | What it does |',
+        '| --- | --- | --- | --- |',
+        '| warn | 70% | 80% | first nudge: a percentage of the limit, or a token count |',
+        '| stop | 65% | 88% | second nudge, in the same two forms |',
+        '| reserve | 30k | 30k | room kept for the hand-over on a small window |',
+      ].join('\n'),
+    )
+    expect(help.text).toMatch(/\n\| `\/compact-warning help` \| this list \|$/)
+    expect(help.text).not.toContain('Health:')
+  }
+})
+
+const NOW_COMMAND = { ...STATUS_COMMAND, args: 'now' } as const
+
+test('now offers a fresh proposal at once, with no model turn, also when unattended is on', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), settings: { isUnattended: true } })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+
+  const now = await $.command.run(NOW_COMMAND)
+  expect(now.text).toBe('Ready to compact: the /compact line is in the prompt box. Press Enter to run it.')
+  expect(w.fills).toEqual(['/compact Keep the plan.'])
+  expect(w.prompts).toEqual([])
+
+  // It was handed over: the end of the turn neither offers it again nor compacts.
+  await $.turn.complete(TURN_END)
+  await clock.advance(1000)
+  expect(w.fills.length).toBe(1)
+  expect(w.compactions).toEqual([])
+
+  const ui = await band($)
+  expect(await ui.find({ type: 'Text', text: /Ready to compact at 85% of auto-compact\./ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('now leaves a draft in the prompt box, and says how to compact anyway', async ($, on) => {
+  const w = world(on, { tokens: at(85), draft: 'half a thought' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+
+  const now = await $.command.run(NOW_COMMAND)
+  expect(now.text).toBe('Ready to compact. Type /compact and press Enter: the saved instructions are used.')
+  expect(w.fills).toEqual([])
+  expect(w.draft).toBe('half a thought')
+
+  // The person runs /compact alone: the stored instructions apply.
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES })
+  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: 'Keep the plan.' }])
+})
+
+test('before Claude Code 2.1.333 now cannot ask Claude, says so, and the report does not offer it', async ($, on) => {
+  const w = world(on, { tokens: at(12), version: '2.1.332' })
+  await $.session.start(START)
+
+  const now = await $.command.run(NOW_COMMAND)
+  expect(now.text).toBe(
+    'Asking Claude for a proposal needs Claude Code 2.1.333 or later, and this is 2.1.332. Ask Claude yourself to propose a compaction.',
+  )
+  expect(w.prompts).toEqual([])
+  expect(w.fills).toEqual([])
+
+  const report = await $.command.run(STATUS_COMMAND)
+  expect(report.text).toContain('Health: working')
+  expect(report.text).toContain('Claude Code: 2.1.332\nProposal: none')
+  expect(report.text).not.toContain('For one now')
+})
+
+test('where Claude Code refuses the request, now says so and the mod stays healthy', async ($, on) => {
+  // The test kit, like `claude -p`, has no command that the person typed in a terminal.
+  const w = world(on, { tokens: at(12), version: '2.1.337' })
+  await $.session.start(START)
+
+  const report = await $.command.run(STATUS_COMMAND)
+  expect(report.text).toContain('Claude Code: 2.1.337\nProposal: none. For one now: /compact-warning now')
+
+  const now = await $.command.run(NOW_COMMAND)
+  expect(now.text).toMatch(
+    /^Could not ask Claude for a proposal\. Ask Claude yourself to propose a compaction\. Claude Code said: compact-warning: prompt\.submit: called from a command\.run hook/,
+  )
+  expect(w.prompts).toEqual([])
+  expect(w.toasts).toEqual([])
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Health: working\n')
+})
+
+test('now does not offer a proposal the conversation has moved on from', async ($, on) => {
+  const w = world(on, { tokens: at(12), version: '2.1.337' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  w.tokens = at(12) + 5000
+
+  const now = await $.command.run(NOW_COMMAND)
+  expect(now.text).toContain('Could not ask Claude for a proposal.')
+  expect(w.fills).toEqual([])
+})
+
+test('now never offers a proposal whose state is gone: after a rewind it asks Claude', async ($, on) => {
+  const w = world(on, { tokens: at(85), version: '2.1.337' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  // A rewind: the context holds less than half of what it held at the proposal.
+  w.tokens = at(40)
+
+  const now = await $.command.run(NOW_COMMAND)
+  expect(now.text).toMatch(/^Could not ask Claude for a proposal\. /)
+  expect(w.fills).toEqual([])
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain(
+    '\nProposal: none. For one now: /compact-warning now',
+  )
+})
+
+test('now is refused with a value or for a project, and below the floor says that the mod is off', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+
+  const valued = await $.command.run({ ...STATUS_COMMAND, args: 'now please' })
+  expect(valued.text).toMatch(/^Run \/compact-warning now alone: now takes no value\.\n\nUsage: /)
+  expect(valued.text).toContain(
+    '\n| `/compact-warning now` | get a /compact line now, without waiting for a nudge |\n',
+  )
+  const project = await $.command.run({ ...STATUS_COMMAND, args: 'project now' })
+  expect(project.text).toMatch(/^Run \/compact-warning now without project: now is not a setting\.\n\nUsage: /)
+
+  w.version = '2.1.311'
+  const off = await $.command.run(NOW_COMMAND)
+  expect(off.text).toBe(
+    'Health: off, needs Claude Code 2.1.325 or later, this is 2.1.311\nUpdate Claude Code to turn the mod on. Its stable channel gets a version later than its latest channel.',
+  )
+  expect(w.prompts).toEqual([])
 })
 
 test('each threshold is told once, with the tool result', async ($, on) => {
@@ -741,6 +892,19 @@ test("an agent list that fails leaves a subagent's tool call as it was", async (
   expect(ran.context ?? []).toEqual([])
   expect(w.sends).toEqual([])
   expect(last(w.statuses)).toContain('error in tool.call:')
+})
+
+test("the mod's own prompt carries no note, though a nudge is due", async ($, on) => {
+  const w = world(on, { tokens: at(89) })
+  await $.session.start(START)
+  await $.prompt.submit({ text: 'Resume.', wait: false, origin: { kind: 'plugin', name: 'compact-warning' } })
+  // Another mod's prompt is the person's business: it gets the nudge.
+  await $.prompt.submit({ text: 'Lint.', wait: false, origin: { kind: 'plugin', name: 'other-mod' } })
+
+  expect(w.prompts).toEqual([
+    { text: 'Resume.', context: [] },
+    { text: 'Lint.', context: [expect.stringContaining('Stop at the next breakpoint') as unknown as string] },
+  ])
 })
 
 test('a prompt carries the nudge too, and a slash command none', async ($, on) => {

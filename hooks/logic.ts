@@ -1,7 +1,7 @@
 // The mod's decisions and wording, with no engine calls: register.tsx wires
 // these to the session, and logic.test.ts checks them alone.
 
-import type { AgentInfo, AgentStatus } from 'claude-code'
+import type { AgentInfo, AgentStatus, PromptOrigin } from 'claude-code'
 
 import type { Gauge, Proposal, Told } from '../types'
 
@@ -249,12 +249,109 @@ function markText(mark: Mark): string {
   return mark.unit === 'percent' ? `${mark.value}%` : tokensText(mark.value)
 }
 
+function onOff(value: boolean): string {
+  return value ? 'on' : 'off'
+}
+
+function onOffIn(text: string): boolean | undefined {
+  return text === 'on' ? true : text === 'off' ? false : undefined
+}
+
+/**
+ * What the mod knows of one setting. The parser, the report and the help list
+ * read it; its default is in `DEFAULT_SETTINGS`.
+ */
+type SettingFacts<K extends keyof Settings> = {
+  /** The word the person types. */
+  name: string
+  /** What it does, in a few words. */
+  meaning: string
+  /** The values it takes, as a refusal names them: "Give <name> <form>." */
+  form: string
+  /** Reads a typed value; undefined when it does not fit. */
+  parse: (text: string) => Settings[K] | undefined
+  /** Writes a value as the report and the help list show it. */
+  text: (value: Settings[K]) => string
+}
+
+const MARK_FORM = 'a percentage such as 80%, or a token count such as 250k'
+const ON_OFF_FORM = 'the value on or off'
+
+/** Each setting's facts, in the order the report and the help list name them. */
+const SETTING_FACTS: { readonly [K in keyof Settings]: SettingFacts<K> } = {
+  warn: {
+    name: 'warn',
+    meaning: 'first nudge: a percentage of the limit, or a token count',
+    form: MARK_FORM,
+    parse: markIn,
+    text: markText,
+  },
+  stop: {
+    name: 'stop',
+    meaning: 'second nudge, in the same two forms',
+    form: MARK_FORM,
+    parse: markIn,
+    text: markText,
+  },
+  reserveTokens: {
+    name: 'reserve',
+    meaning: 'room kept for the hand-over on a small window',
+    form: 'a token count such as 30k, or 0 for none',
+    parse: countIn,
+    text: tokensText,
+  },
+  isUnattended: {
+    name: 'unattended',
+    meaning: 'on: compact without asking',
+    form: ON_OFF_FORM,
+    parse: onOffIn,
+    text: onOff,
+  },
+  isForSubagents: {
+    name: 'subagents',
+    meaning: 'off: leave subagents alone',
+    form: ON_OFF_FORM,
+    parse: onOffIn,
+    text: onOff,
+  },
+}
+
+// The record's own order: the keys of a literal keep the order they were written in.
+const SETTING_KEYS = Object.keys(SETTING_FACTS) as ReadonlyArray<keyof Settings>
+
+/** A setting's value as the report and the help list write it. */
+function valueText<K extends keyof Settings>(key: K, value: Settings[K]): string {
+  const facts: SettingFacts<K> = SETTING_FACTS[key]
+
+  return facts.text(value)
+}
+
+/** The change that a typed value makes, and the value as written; undefined when it does not fit. */
+function changeOf<K extends keyof Settings>(
+  key: K,
+  typed: string,
+): { change: StoredSettings; shown: string } | undefined {
+  const facts: SettingFacts<K> = SETTING_FACTS[key]
+  const value = facts.parse(typed)
+
+  if (value === undefined) {
+    return undefined
+  }
+
+  const change: StoredSettings = {}
+  change[key] = value
+
+  return { change, shown: facts.text(value) }
+}
+
 /** Where a change goes: the machine's settings, or the project's. */
 export type Scope = 'machine' | 'project'
 
 /** What `/compact-warning <args>` asks for. */
 export type Request =
   | { kind: 'report' }
+  | { kind: 'help' }
+  | { kind: 'now' }
   | { kind: 'reset'; scope: Scope }
   | { kind: 'set'; scope: Scope; change: StoredSettings; said: string }
   | { kind: 'refuse'; why: string }
@@ -262,17 +359,11 @@ export type Request =
 /** A request that changes the settings. */
 export type Change = Extract<Request, { kind: 'reset' | 'set' }>
 
-export const USAGE = [
-  'Settings:',
-  `/${COMMAND} warn 80%: the first nudge, as a percentage of the limit or a token count (250k)`,
-  `/${COMMAND} stop 88%: the second nudge`,
-  `/${COMMAND} reserve 30k: room kept for the hand-over on a small window`,
-  `/${COMMAND} unattended on: compact without asking`,
-  `/${COMMAND} subagents off: leave subagents alone`,
-  `/${COMMAND} reset: back to the defaults`,
-  `/${COMMAND} project stop 300k: any setting, for this project only`,
-  `/${COMMAND} project reset: remove this project's settings`,
-].join('\n')
+/** The word that asks for a compaction now, rather than at a nudge. */
+const NOW = 'now'
+const HELP = 'help'
+/** The words that ask for the help list. */
+const HELP_WORDS: ReadonlySet<string> = new Set([HELP, '--help', '-h', '?'])
 
 /** Reads what the person typed after the command's name. */
 export function requestOf(args: string): Request {
@@ -293,6 +384,22 @@ export function requestOf(args: string): Request {
       : { kind: 'report' }
   }
 
+  // Whatever follows: someone who asks for help gets it.
+  if (HELP_WORDS.has(name)) {
+    return { kind: 'help' }
+  }
+
+  // `now` acts on this session at once: it is not a setting, and takes no value.
+  if (name === NOW && scope === 'project') {
+    return { kind: 'refuse', why: `Run /${COMMAND} ${NOW} without project: ${NOW} is not a setting.` }
+  }
+
+  if (name === NOW) {
+    return value === ''
+      ? { kind: 'now' }
+      : { kind: 'refuse', why: `Run /${COMMAND} ${NOW} alone: ${NOW} takes no value.` }
+  }
+
   if (name === 'reset' && value === '') {
     return { kind: 'reset', scope }
   }
@@ -301,39 +408,17 @@ export function requestOf(args: string): Request {
     return { kind: 'refuse', why: 'Give one setting and one value.' }
   }
 
-  if (name === 'warn' || name === 'stop') {
-    const mark = markIn(value)
+  const key = SETTING_KEYS.find(each => SETTING_FACTS[each].name === name)
 
-    return mark === undefined
-      ? { kind: 'refuse', why: `Give ${name} a percentage such as 80%, or a token count such as 250k.` }
-      : set({ [name]: mark }, markText(mark))
+  if (key === undefined) {
+    return { kind: 'refuse', why: `There is no setting "${name}".` }
   }
 
-  if (name === 'reserve') {
-    const tokens = countIn(value)
+  const changed = changeOf(key, value)
 
-    return tokens === undefined
-      ? { kind: 'refuse', why: 'Give reserve a token count such as 30k, or 0 for none.' }
-      : set({ reserveTokens: tokens }, tokensText(tokens))
-  }
-
-  if (name === 'unattended') {
-    return value === 'on' || value === 'off'
-      ? set({ isUnattended: value === 'on' }, value)
-      : { kind: 'refuse', why: 'Give unattended the value on or off.' }
-  }
-
-  if (name === 'subagents') {
-    return value === 'on' || value === 'off'
-      ? set({ isForSubagents: value === 'on' }, value)
-      : { kind: 'refuse', why: 'Give subagents the value on or off.' }
-  }
-
-  return { kind: 'refuse', why: `There is no setting "${name}".` }
-}
-
-function onOff(value: boolean): string {
-  return value ? 'on' : 'off'
+  return changed === undefined
+    ? { kind: 'refuse', why: `Give ${name} ${SETTING_FACTS[key].form}.` }
+    : set(changed.change, changed.shown)
 }
 
 /**
@@ -341,17 +426,61 @@ function onOff(value: boolean): string {
  * folder, only the ones it sets.
  */
 export function settingsText(stored: StoredSettings): string {
-  const { warn, stop, reserveTokens, isUnattended, isForSubagents } = stored
+  return SETTING_KEYS.flatMap(key => {
+    const value = stored[key]
+
+    return value === undefined ? [] : [`${SETTING_FACTS[key].name} ${valueText(key, value)}`]
+  }).join(', ')
+}
+
+/** The other commands, each with what it does, for the help list. */
+const OTHER_COMMANDS: ReadonlyArray<{ args: string; meaning: string }> = [
+  { args: '', meaning: 'the report' },
+  { args: NOW, meaning: 'get a /compact line now, without waiting for a nudge' },
+  { args: 'reset', meaning: "put this machine's settings back to the defaults" },
+  { args: 'project reset', meaning: "remove this project's settings" },
+  { args: HELP, meaning: 'this list' },
+]
+
+/** A command as the person types it. */
+function commandLine(args: string): string {
+  return args === '' ? `/${COMMAND}` : `/${COMMAND} ${args}`
+}
+
+/** One row of a markdown table. */
+function tableRow(cells: readonly string[]): string {
+  return `| ${cells.join(' | ')} |`
+}
+
+/**
+ * The help list: how to change a setting, each setting with its value in
+ * force and its default, and the other commands. Claude Code draws a
+ * command's text as markdown, so the list is markdown tables.
+ */
+export function helpText(settings: Settings): string {
+  const settingRows = SETTING_KEYS.map(key =>
+    tableRow([
+      SETTING_FACTS[key].name,
+      valueText(key, settings[key]),
+      valueText(key, DEFAULT_SETTINGS[key]),
+      SETTING_FACTS[key].meaning,
+    ]),
+  )
+  const commandRows = OTHER_COMMANDS.map(each => tableRow([`\`${commandLine(each.args)}\``, each.meaning]))
 
   return [
-    warn === undefined ? undefined : `warn ${markText(warn)}`,
-    stop === undefined ? undefined : `stop ${markText(stop)}`,
-    reserveTokens === undefined ? undefined : `reserve ${tokensText(reserveTokens)}`,
-    isUnattended === undefined ? undefined : `unattended ${onOff(isUnattended)}`,
-    isForSubagents === undefined ? undefined : `subagents ${onOff(isForSubagents)}`,
-  ]
-    .filter(part => part !== undefined)
-    .join(', ')
+    `Usage: \`/${COMMAND} [project] <setting> <value>\``,
+    `For every session on this machine: \`/${COMMAND} stop 300k\``,
+    `For this project only: \`/${COMMAND} project stop 300k\``,
+    '',
+    tableRow(['Setting', 'Now', 'Default', 'What it does']),
+    tableRow(['---', '---', '---', '---']),
+    ...settingRows,
+    '',
+    tableRow(['Command', 'What it does']),
+    tableRow(['---', '---']),
+    ...commandRows,
+  ].join('\n')
 }
 
 /** Why a `project` command is refused in a session that has no project. */
@@ -430,6 +559,35 @@ export function subagentsLine(settings: Settings, version: string | undefined): 
   return settings.isForSubagents && isTooOldForSubagents(version)
     ? `Subagents: not asked on this Claude Code. That part needs ${SUBAGENTS_MIN_VERSION} or later.`
     : undefined
+}
+
+/**
+ * The oldest Claude Code on which `/compact-warning now` can ask the model for
+ * a proposal. From this version a command's hook may submit a prompt with
+ * `consent`, and the turn counts as the person's: they typed the command. An
+ * older Claude Code refuses any prompt from a command's hook, with or without
+ * it. There `now` offers only a proposal that is already stored, and says why
+ * it cannot ask. Like the subagent part, this does not raise the floor.
+ */
+export const CONSENT_MIN_VERSION = '2.1.333'
+
+/**
+ * True when this Claude Code takes `consent` with a prompt, and so lets `now`
+ * ask the model. An unknown version counts as new enough.
+ */
+export function takesConsent(version: string | undefined): boolean {
+  return version === undefined || !isOlder(version, CONSENT_MIN_VERSION)
+}
+
+/**
+ * The person's act that the prompt of `now` answers, in their words. Claude
+ * Code shows these words to no hook and no model.
+ */
+export const NOW_CONSENT = `Typed /${COMMAND} ${NOW}`
+
+/** True when a prompt came from this mod itself, which is named `name`. */
+export function isOwnPrompt(origin: PromptOrigin, name: string): boolean {
+  return origin.kind === 'plugin' && origin.name === name
 }
 
 /** Where the two nudges come, in tokens of context. */
@@ -568,7 +726,10 @@ function capitalized(text: string): string {
 const BREAKPOINT =
   'A good breakpoint: verified work is committed, no command is half-run, and no subagent or background task is about to report.'
 
-const HAND_OVER = `At the breakpoint, write the session's state where the project keeps it (a status document, a commit). If the project has no such place, create none: let your instructions say what state the summary must keep. Then call the tool ${TOOL} with the instructions for the summary, and end your turn. Load the tool with ToolSearch if its schema is not loaded.`
+/** The hand-over itself, which a nudge and `now` both ask for. */
+const WRITE_AND_PROPOSE = `write the session's state where the project keeps it (a status document, a commit). If the project has no such place, create none: let your instructions say what state the summary must keep. Then call the tool ${TOOL} with the instructions for the summary, and end your turn. Load the tool with ToolSearch if its schema is not loaded.`
+
+const HAND_OVER = `At the breakpoint, ${WRITE_AND_PROPOSE}`
 
 /** What the model reads when the fill reaches a nudge. */
 export function nudgeText(level: 'warn' | 'stop', gauge: Gauge, hasProposal: boolean): string {
@@ -582,6 +743,61 @@ export function nudgeText(level: 'warn' | 'stop', gauge: Gauge, hasProposal: boo
       : 'Stop at the next breakpoint, and start no new piece of work.'
 
   return `${head} ${ask} ${BREAKPOINT} ${HAND_OVER}${again}`
+}
+
+/**
+ * What the model reads when the person runs `/compact-warning now`. The mod
+ * sends it as a prompt, which the model reads under the mod's name. `gauge` is
+ * null before the first reading. `isStale` is true when a proposal is stored
+ * that the conversation has moved on from.
+ */
+export function nowText(gauge: Gauge | null, isStale: boolean): string {
+  const at = gauge === null ? '' : ` ${where(gauge)}`
+  const renew = isStale
+    ? ' A proposal from earlier is stored, and the conversation has moved on since: write new instructions for the state as it is now.'
+    : ''
+
+  return `[compact-warning] The user ran /${COMMAND} ${NOW}: they want to compact this conversation now.${at} Start no new piece of work. ${capitalized(WRITE_AND_PROPOSE)}${renew}`
+}
+
+/**
+ * What `/compact-warning now` says after it asked the model for a proposal:
+ * what comes when the model's turn ends.
+ */
+export function askedText(isUnattended: boolean): string {
+  const then = isUnattended
+    ? 'When its turn ends, the mod compacts the conversation, and Claude goes on.'
+    : 'When its turn ends, the /compact line comes into the prompt box.'
+
+  return `Asked Claude to write down its state and propose a compaction. ${then}`
+}
+
+const ASK_YOURSELF = 'Ask Claude yourself to propose a compaction.'
+
+/**
+ * What `/compact-warning now` says when Claude Code refused its request, with
+ * Claude Code's reason. Claude Code takes the request only from a command
+ * that the person typed in its terminal: under `claude -p`, for one, it
+ * refuses.
+ */
+export function notAskedText(reason: string): string {
+  return `Could not ask Claude for a proposal. ${ASK_YOURSELF} Claude Code said: ${reason}`
+}
+
+/** What `/compact-warning now` says on a Claude Code too old to ask Claude. */
+export function nowNeedsText(version: string): string {
+  return `Asking Claude for a proposal needs Claude Code ${CONSENT_MIN_VERSION} or later, and this is ${version}. ${ASK_YOURSELF}`
+}
+
+/**
+ * What the person reads when a proposal is offered: in the toast at the end of
+ * a turn, and from `/compact-warning now`. `isFilled` is false when the prompt
+ * box held a draft, or could not be filled.
+ */
+export function offeredText(isFilled: boolean): string {
+  return isFilled
+    ? 'Ready to compact: the /compact line is in the prompt box. Press Enter to run it.'
+    : 'Ready to compact. Type /compact and press Enter: the saved instructions are used.'
 }
 
 const SUBAGENT_SHAPE =
@@ -654,6 +870,15 @@ export function ageOf(proposal: Pick<Proposal, 'tokens'> | null, gauge: Gauge | 
   }
 
   return Math.max(0, gauge.tokens - proposal.tokens)
+}
+
+/**
+ * True when the context holds far fewer tokens than when the proposal was
+ * stored: it was compacted, cleared or rewound since, and the state the
+ * proposal describes is gone. False when either size is unknown.
+ */
+export function isGone(proposal: Pick<Proposal, 'tokens'>, gauge: Gauge | null): boolean {
+  return proposal.tokens !== null && gauge !== null && gauge.tokens < proposal.tokens / 2
 }
 
 /**
@@ -1053,13 +1278,19 @@ function contextLine(report: Report): string {
     : `Context: ${sizes(gauge)}, ${gauge.percent}% of the window (auto-compact is off)`
 }
 
-function proposalLine(proposal: Proposal | null, gauge: Gauge | null): string {
+/**
+ * The report's line on the proposal. `canAsk` is true when `now` can ask the
+ * model for one on this Claude Code: the line then says how.
+ */
+function proposalLine(proposal: Proposal | null, gauge: Gauge | null, canAsk: boolean): string {
+  const ask = (what: string): string => (canAsk ? `. For ${what}: /${COMMAND} ${NOW}` : '')
+
   if (proposal === null) {
-    return 'Proposal: none'
+    return `Proposal: none${ask('one now')}`
   }
 
   const age = ageOf(proposal, gauge)
-  const old = age < STALE_TOKENS ? '' : `, saved ${tokensText(age)} tokens ago`
+  const old = age < STALE_TOKENS ? '' : `, saved ${tokensText(age)} tokens ago${ask('a new one')}`
   const state = proposal.isHandedOver ? 'ready for /compact' : 'stored, offered when the turn ends'
 
   return `Proposal: ${state}${old}\n${proposal.instructions}`
@@ -1077,12 +1308,11 @@ export function reportText(report: Report): string {
     `Nudges: ${nudgesAt(thresholdsOf(limit, settings))}, ${TOLD_WORDS[told]}`,
     `Settings: ${settingsText(settings)}`,
     ...layers.map(layer => `Set for ${placeOf(layer.folder, project)}: ${settingsText(layer.stored)}`),
-    `To change one: /${COMMAND} stop 300k`,
-    ...(project === undefined ? [] : [`For this project only: /${COMMAND} project stop 300k`]),
+    `Settings and commands: ${commandLine(HELP)}`,
     `Claude Code: ${engineVersion ?? 'unknown version'}`,
     ...(subagents === undefined ? [] : [subagents]),
     ...(updates === undefined ? [] : [updatesText(updates)]),
-    proposalLine(proposal, gauge),
+    proposalLine(proposal, gauge, takesConsent(engineVersion)),
   ].join('\n')
 }
 

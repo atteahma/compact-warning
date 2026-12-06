@@ -56,6 +56,27 @@ background task is about to report.
 - **Claude is told to create no new files.** If your project has no place for the state,
   the instructions carry it.
 
+### Compact now
+
+To compact at a point you choose, run `/compact-warning now`. Use it when a piece of work
+is done, or before you turn to another task. You need not wait for a nudge.
+
+```text
+❯ /compact-warning now
+  ⎿  compact-warning: Asked Claude to write down its state and propose a compaction. When
+     its turn ends, the /compact line comes into the prompt box.
+```
+
+Claude then writes its state and proposes a compaction, as at a breakpoint. When its turn
+ends, `/compact <instructions>` is in your prompt box. Press Enter.
+
+- **A fresh proposal is used at once.** If Claude proposed one recently, the mod puts its
+  `/compact` line in the prompt box, and Claude is not asked again.
+- **With `unattended on`,** the mod compacts by itself when Claude's turn ends, and Claude
+  goes on.
+- **Asking Claude needs Claude Code 2.1.333 or later.** On an older one, `now` uses only a
+  fresh proposal, and says why it cannot ask.
+
 ### Subagents
 
 A subagent has nobody at a prompt: Claude Code compacts it by itself when its context is
@@ -101,11 +122,10 @@ Health: working
 Context: 116k of 967k tokens, 12% of auto-compact
 Nudges: at 774k and 851k tokens, none sent yet
 Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on
-To change one: /compact-warning stop 300k
-For this project only: /compact-warning project stop 300k
-Claude Code: 2.1.328
+Settings and commands: /compact-warning help
+Claude Code: 2.1.337
 Updates: automatic
-Proposal: none
+Proposal: none. For one now: /compact-warning now
 ```
 
 ## Settings
@@ -119,6 +139,11 @@ settings of its own: see [For one project](#for-one-project).
 /compact-warning unattended on
 /compact-warning reset
 ```
+
+`/compact-warning help` lists the settings in a table: each with its value in this session,
+its default, and what it does. Under the table come the other commands. A word that
+`/compact-warning` does not know gets the same list, after a sentence that says what was
+wrong.
 
 | Setting | Default | Meaning |
 |---|---|---|

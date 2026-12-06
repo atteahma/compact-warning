@@ -4,6 +4,32 @@ Each release names the Claude Code versions it was checked on. Claude Code ships
 daily, so a release can stop working on a later version. The daily check in this repository
 shows when that happens.
 
+## 0.5.0
+
+Checked on Claude Code 2.1.337. The tests also pass on 2.1.325, the oldest version it runs
+on, and on 2.1.332 and 2.1.333.
+
+- **Compact now.** `/compact-warning now` asks Claude to write down its state and propose a
+  compaction, without waiting for a nudge. When Claude's turn ends, the `/compact` line is
+  in the prompt box. With `unattended on`, the mod compacts by itself.
+- **A fresh proposal is used at once.** If one is stored and the conversation has not
+  moved on, `now` puts its `/compact` line in the prompt box without asking Claude.
+- **Asking Claude needs Claude Code 2.1.333 or later.** Older versions refuse a prompt from
+  a mod's command. There `now` uses only a fresh proposal, and says why it cannot ask.
+- **The report says how to get a proposal.** From Claude Code 2.1.333, its `Proposal:` line
+  names `/compact-warning now` when no proposal is stored, or when the stored one is old.
+- **A proposal whose state is gone is never offered.** After a rewind, `now` asks Claude
+  for a new proposal.
+- **The toast at the hand-over says where the line is:** "Ready to compact: the /compact
+  line is in the prompt box."
+- **A help list.** `/compact-warning help` shows the settings in a table: each with its
+  value in this session, its default, and what it does. Under it come the other commands.
+  `--help`, `-h` and `?` show the same.
+- **A refusal shows the help list.** A word the command does not know gets its sentence, then
+  the list, in place of the old eight lines.
+- **The report points at the list.** One line, `Settings and commands: /compact-warning
+  help`, replaces the two lines on how to change a setting.
+
 ## 0.4.0
 
 Checked on Claude Code 2.1.332. The tests also pass on 2.1.325, the oldest version it runs

@@ -15,28 +15,30 @@
 // line above the prompt says for a few seconds that the checks passed.
 
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, EngineInterface, Register } from 'claude-code'
+import type { AgentInfo, EngineInterface, PromptSubmitArgs, Register } from 'claude-code'
 
-import type { Gauge } from '../types'
+import type { Gauge, Proposal } from '../types'
 import {
   COMMAND,
   INSTRUCTIONS_DESCRIPTION,
   MAX_SUBAGENT_ASKS,
   MAX_TASKS,
   MIN_VERSION,
+  NOW_CONSENT,
   NO_PROJECT,
   PRECOMPUTE_SKIP,
   RESUME_PROMPT,
   SETTINGS_KEY,
   STALE_NOTE,
+  STALE_TOKENS,
   SUBAGENTS_OFF,
   SUBAGENT_STORED,
   TOOL_DESCRIPTION,
   TOOL_NAME,
   UPDATES_NOTICE,
   UPDATES_TOLD_KEY,
-  USAGE,
   ageOf,
+  askedText,
   asksSubagents,
   changedText,
   cleanInstructions,
@@ -48,16 +50,23 @@ import {
   gaugeOf,
   greetingText,
   hasShrunk,
+  helpText,
   installOf,
   instructionsFor,
   isAutoUpdated,
+  isGone,
   isNoticeDue,
   isOlder,
+  isOwnPrompt,
   isStronger,
   levelOf,
+  notAskedText,
+  nowNeedsText,
+  nowText,
   nudgeText,
   offGreeting,
   offReport,
+  offeredText,
   projectOf,
   readyHint,
   readyText,
@@ -73,6 +82,7 @@ import {
   subagentLimitOf,
   subagentNudgeText,
   subagentThresholdOf,
+  takesConsent,
   taskOf,
   thresholdsOf,
   toastText,
@@ -86,6 +96,13 @@ type Engine = EngineInterface
  * and its model's window. An older one leaves both out, and its types too.
  */
 type Sized = { tokenCount?: number; contextWindowSize?: number }
+
+/**
+ * What `$.prompt.submit` takes from Claude Code 2.1.333 on: `consent`, the
+ * person's words for the act that the prompt answers. An older one lacks the
+ * field, and its types too.
+ */
+type Consented = PromptSubmitArgs & { consent?: string }
 
 // The mod's own tool, matched by pattern: the typed tool names are only
 // the ones that were connected when the engine last wrote the types.
@@ -113,7 +130,8 @@ const LONG_TOAST_MS = 10 * 1000
 /** How long the line of the start check stays above the prompt. */
 const GREETING_MS = 10 * 1000
 const ERROR_LENGTH = 160
-const COMMAND_DESCRIPTION = 'Show how close this session is to auto-compaction, or change a setting'
+const COMMAND_DESCRIPTION =
+  'Show how close this session is to auto-compaction, get a /compact line now, or change a setting'
 
 /** What the context is measured against. */
 type Limit = {
@@ -397,6 +415,20 @@ async function greet($: Engine, line: GreetingText): Promise<void> {
 }
 
 /**
+ * The stored proposal, for the context as `reading` measures it. One whose
+ * state is gone (`isGone`) is dropped, and the answer is null.
+ */
+async function proposalFor($: Engine, reading: Gauge | null): Promise<Proposal | null> {
+  const stored = await read($, proposal)
+
+  if (stored === null || !isGone(stored, reading)) {
+    return stored
+  }
+
+  return update($, proposal, () => null)
+}
+
+/**
  * Reads the fill and answers the note for the model when it has reached a
  * nudge the model has not had yet. Of several calls at once, one reads.
  */
@@ -418,14 +450,7 @@ async function sense($: Engine): Promise<string | undefined> {
       return undefined
     }
 
-    let stored = await read($, proposal)
-
-    // Far fewer tokens than when it was proposed: the context was compacted,
-    // cleared or rewound, and the proposal describes a state that is gone.
-    if (stored !== null && stored.tokens !== null && reading.tokens < stored.tokens / 2) {
-      stored = await update($, proposal, () => null)
-    }
-
+    const stored = await proposalFor($, reading)
     const before = await read($, told)
     const thresholds = thresholdsOf(reading.limit, await settingsNow($))
     const level = levelOf(reading.tokens, thresholds)
@@ -612,20 +637,70 @@ async function handOver($: Engine, hasAnswered: boolean): Promise<void> {
     return
   }
 
-  // A draft the person is typing stays: /compact alone uses the instructions.
+  const isFilled = await offer($, stored.instructions)
+  $.ui.toast(offeredText(isFilled), { timeoutMs: LONG_TOAST_MS })
+}
+
+/**
+ * Offers the stored proposal to the person: puts its /compact line in the
+ * prompt box, and shows the row above the prompt. True when the box was
+ * filled; a draft the person is typing stays, and /compact alone then uses the
+ * instructions.
+ */
+async function offer($: Engine, instructions: string): Promise<boolean> {
   const box = await $.prompt.read()
   const isFilled =
-    box.text.trim() === '' &&
-    (await $.prompt.fill({ text: compactLine(stored.instructions) })).isFilled
+    box.text.trim() === '' && (await $.prompt.fill({ text: compactLine(instructions) })).isFilled
 
   await update($, proposal, held => (held === null ? held : { ...held, isHandedOver: true }))
   await update($, isRowHidden, () => false)
-  $.ui.toast(
-    isFilled
-      ? 'Ready to compact. Press Enter to run the /compact line.'
-      : 'Ready to compact. Type /compact and press Enter: the saved instructions are used.',
-    { timeoutMs: LONG_TOAST_MS },
-  )
+
+  return isFilled
+}
+
+/**
+ * Answers `/compact-warning now`. A fresh proposal is offered at once, with no
+ * model turn, also when `unattended` is on: the person is at the prompt.
+ * Otherwise the model is asked for a proposal, and the end of its turn hands
+ * it over as after a nudge.
+ *
+ * Claude Code takes a prompt from a command's hook only with `consent`, before
+ * the hook returns, for a command the person typed in its terminal. The turn
+ * then counts as theirs. Before 2.1.333 the mod does not ask: it says why.
+ * Where Claude Code refuses the prompt (`claude -p`), the person is told, and
+ * the mod's health is untouched: nothing failed.
+ */
+async function compactNow($: Engine): Promise<string> {
+  const reading = await measure($)
+  await show($, reading)
+  // A proposal whose state is gone is never offered: Claude is asked afresh.
+  const stored = await proposalFor($, reading)
+
+  if (stored !== null && ageOf(stored, reading) < STALE_TOKENS) {
+    const isFilled = await offer($, stored.instructions)
+
+    return offeredText(isFilled)
+  }
+
+  if (!takesConsent(engineVersion)) {
+    return nowNeedsText(engineVersion ?? '')
+  }
+
+  // A field the floor's types lack: built apart, so that no check of excess fields applies.
+  const prompt: Consented = { text: nowText(reading, stored !== null), consent: NOW_CONSENT }
+  let submitted
+
+  try {
+    submitted = await $.prompt.submit(prompt)
+  } catch (error) {
+    return notAskedText(messageOf(error))
+  }
+
+  if (submitted.drop !== undefined) {
+    return notAskedText(submitted.drop)
+  }
+
+  return askedText((await settingsNow($)).isUnattended)
 }
 
 /**
@@ -730,7 +805,7 @@ export const register: Register = on => {
       await $.command.register({
         name: COMMAND,
         description: COMMAND_DESCRIPTION,
-        argumentHint: '[project] [setting value]',
+        argumentHint: '[now | help | [project] setting value]',
       })
       await $.tool.register({
         name: TOOL_NAME,
@@ -845,7 +920,8 @@ export const register: Register = on => {
       }
     }
 
-    if (isOff || e.command !== undefined || e.isMeta === true) {
+    // A prompt that the mod sent itself says what the model needs: it gets no notes.
+    if (isOff || e.command !== undefined || e.isMeta === true || isOwnPrompt(e.origin, $.plugin.name)) {
       return next(e)
     }
 
@@ -946,9 +1022,10 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The report, which is also the health check on demand, or a change to a
-  // setting. A change is saved for every session on this machine, or for the
-  // project's folder, and answers with the report.
+  // The report, which is also the health check on demand; `now`, a hand-over
+  // at once; the help list; or a change to a setting. A change is saved for
+  // every session on this machine, or for the project's folder, and answers
+  // with the report. A refusal answers with the help list.
   on('command.run', { command: COMMAND }, async ($, e) => {
     const text = await guarded($, 'the command', async () => {
       // After a /cd the session is in another project: read its settings afresh.
@@ -960,16 +1037,24 @@ export const register: Register = on => {
       }
 
       const request = requestOf(e.args)
+      const { settings, project, layers } = await settingsHere($)
+
+      if (request.kind === 'help') {
+        return helpText(settings)
+      }
 
       if (request.kind === 'refuse') {
-        return `${request.why}\n\n${USAGE}`
+        return `${request.why}\n\n${helpText(settings)}`
       }
 
       if (request.kind === 'report') {
         return report($)
       }
 
-      const { project, layers } = await settingsHere($)
+      if (request.kind === 'now') {
+        return compactNow($)
+      }
+
       const key =
         request.scope === 'machine'
           ? SETTINGS_KEY
@@ -978,7 +1063,7 @@ export const register: Register = on => {
             : folderKey(project)
 
       if (key === undefined) {
-        return `${NO_PROJECT}\n\n${USAGE}`
+        return `${NO_PROJECT}\n\n${helpText(settings)}`
       }
 
       await saveSettings($, key, request.kind === 'set' ? request.change : undefined)

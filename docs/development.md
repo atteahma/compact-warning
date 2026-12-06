@@ -100,6 +100,9 @@ the report says so. Do not raise the floor of the whole mod for one part. Releas
 did, and turned the mod off in every session that still ran 2.1.325: a session keeps the
 Claude Code it started with, for days.
 
+`/compact-warning now` gates itself the same way. It asks the model only from 2.1.333
+(`CONSENT_MIN_VERSION`). [Compact now](#compact-now) says why.
+
 The code must pass `tools/check` on the floor and on the newest Claude Code. A field that
 the floor's types lack is read through a type of its own, as `Sized` in
 `hooks/register.tsx` does.
@@ -135,6 +138,62 @@ The tool's description tells the model to aim for 3,000 characters. The tool tak
 - **Only a runaway draft is refused,** with a share to cut, which is easier to hit than a
   count of characters.
 
+## Compact now
+
+`/compact-warning now` gets the person a `/compact` line without waiting for a nudge.
+`compactNow` in `hooks/register.tsx` decides:
+
+1. **A fresh proposal is offered at once.** A proposal is fresh while the context has grown
+   by less than `STALE_TOKENS` since it was stored. The mod then does what the end of a
+   turn does: it fills an empty prompt box, marks the proposal as handed over, and shows
+   the row above the prompt. No model turn runs. This holds with `unattended` on too: the
+   person is at the prompt.
+2. **Otherwise the model is asked.** The hook submits the text of `nowText` with
+   `$.prompt.submit`, before it returns. When the model's turn ends, `turn.complete` hands
+   the proposal over as after a nudge: to the prompt box, or with `unattended` on, to a
+   compaction.
+
+How Claude Code takes that prompt:
+
+- **Only with `consent`, from a command that the person typed in the terminal.** Claude
+  Code refuses a prompt from a `command.run` hook: "it would wait on the turn this hook is
+  holding". From 2.1.333 it makes one exception. The prompt carries `consent`, and the
+  person typed the command in this terminal. The turn then counts as the person's. On
+  2.1.337, a command typed while Claude works is queued, and the exception still holds
+  when it runs.
+- **2.1.325 to 2.1.332 refuse it, with or without `consent`.** Their host check has no such
+  exception, and their types have no `consent` field. There `now` offers only a fresh
+  proposal, and says why it cannot ask. The report does not offer `now` there.
+- **A submit from a timer is no way around.** It passes the test kit, but in a real 2.1.337
+  session it started no turn.
+- **`consent` is typed apart.** The floor's types lack the field, so the prompt is built as
+  `Consented`, the way `Sized` reads the agent list.
+- **A refusal is no failure.** Under `claude -p`, Claude Code refuses the prompt. The
+  command says so, with Claude Code's reason, and the mod's health stays as it was.
+- **The model reads the prompt under the mod's name.** The terminal shows "Prompt from the
+  compact-warning plugin". `asUser` is not set: the text is the mod's, not the person's.
+- **The mod's own prompt gets no notes.** The mod's `prompt.submit` hook hears the prompt it
+  submitted: the debug log shows it nested in the command's dispatch. The prompt says what
+  the model needs, so the hook adds no nudge and no reminder. The prompt that resumes the
+  work after an unattended compaction is the mod's own too, and gets no notes either.
+- **A proposal whose state is gone is never offered.** When the context holds less than half
+  of what it held at the proposal (`isGone`), it was compacted, cleared or rewound since.
+  `now` then drops the proposal and asks Claude, as `sense` drops it at a tool call or a
+  prompt.
+
+What checks it:
+
+- **The tests cannot reach the ask path.** The test kit's `$.command.run` is not a command
+  typed in a terminal, so the kit refuses the prompt, as `claude -p` does. The tests cover
+  the parse, the texts, the fresh path, a proposal whose state is gone, the version gate
+  and the refusal.
+- **A test reaches the guard on the mod's own prompts.** It submits a prompt with the mod's
+  origin, `{ kind: 'plugin', name: 'compact-warning' }`, while a nudge is due, and expects no
+  notes.
+- **`tools/live-check` cannot either.** Its sessions are headless. The driver in
+  `.claude/skills/run-compact-warning/` checks `now` in a real terminal session: its
+  `SKILL.md` has the commands.
+
 ## The settings
 
 The mod declares no `userConfig`, because Claude Code asks for every such option at
@@ -167,6 +226,33 @@ install, also for one with a default. The settings live in the mod's store inste
 - **A read that fails holds no nudge back.** If the root, the keys or a value cannot be
   read, that part counts as not set.
 
+### One home for each fact about a setting
+
+`SETTING_FACTS` in `hooks/logic.ts` holds each setting once: the word the person types,
+what it does, the values it takes, how to read a typed value, and how to write a value.
+The default is in `DEFAULT_SETTINGS`. The parser, its refusals, `settingsText` and the
+help list all read these. A new setting needs an entry in both, its field in `Settings`,
+and its check in `storedOf`, which reads the store.
+
+### The help list
+
+`/compact-warning help` (or `--help`, `-h`, `?`, also after `project`) prints `helpText`.
+The list shows how to change a setting, then a table of the settings, then a table of the
+other commands. The settings table shows each setting's value in force in this session
+beside its default. A refusal prints its sentence, then the same list.
+
+- **Claude Code draws a command's text as markdown.** The types say so for the row of a
+  command's output (`CommandOutput.text`). So the list is two markdown tables, and the
+  `<setting>` of the usage line sits in a code span, where markdown takes no tag.
+- **The terminal draws a markdown table as a boxed table.** At 80 columns it wraps a long
+  cell inside its box, and the columns stay in line.
+- **A fenced block does not work there.** Claude Code puts the mod's name in front of the
+  text, on the line of the fence, so the fence never opens and its backticks show. Columns
+  made of spaces also break where a line wraps.
+- **A blank line shows as one.** The terminal draws a blank line after a refusal's sentence,
+  after the usage lines, and between the two tables. Lines with no blank line between them,
+  such as the report's, draw one under the other.
+
 ## The files
 
 | File | What it holds |
@@ -187,12 +273,12 @@ install, also for one with a default. The settings live in the mod's store inste
 |---|---|
 | `session.start` | Registers the command and the tool, checks the floor, runs the start check, shows the start line. |
 | `tool.call` | Reads the context after each tool, and adds a nudge to the result. Notes the background tasks that tools start. After a subagent's tool, reads the subagent's context and sends it the request for its instructions. Stores a proposal: the main conversation's, or a subagent's under its id. |
-| `prompt.submit` | Does the same at a prompt, and reminds the model while a proposal waits. Forgets a background task when its notification says it ended. |
+| `prompt.submit` | Does the same at a prompt, and reminds the model while a proposal waits. A prompt that the mod sent itself gets no notes. Forgets a background task when its notification says it ended. |
 | `turn.complete` | Hands the proposal over: fills the prompt box, or compacts when `unattended` is on. At the end of a subagent's run, forgets what it held for that subagent. |
 | `session.compact` | Passes the proposal on when you typed no instructions, and a subagent's proposal to that subagent's compaction. Refuses a summary computed ahead of time. Clears the state afterwards. |
 | `session.end` | Clears the state on `/clear`. |
 | `session.measure` | Redraws the status line. |
-| `command.run` | Answers `/compact-warning`: the report, or a change to a setting of the machine or of the project. |
+| `command.run` | Answers `/compact-warning`: the report, a change to a setting of the machine or of the project, `now`, or the help list. For `now` it offers a fresh proposal at once, or asks the model for one. A refusal answers with the help list. |
 | `ui.render` | Draws the start line and the "Ready to compact" row. |
 
 Every hook passes its event on unchanged when the mod's own work fails.

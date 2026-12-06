@@ -3,18 +3,20 @@ import type { AgentInfo, AgentStatus } from 'claude-code'
 
 import {
   AIM_INSTRUCTIONS,
+  CONSENT_MIN_VERSION,
   DEFAULT_SETTINGS,
   INSTRUCTIONS_DESCRIPTION,
   MAX_INSTRUCTIONS,
   MAX_NAMED,
   MAX_SUBAGENT_ASKS,
   MIN_VERSION,
+  NOW_CONSENT,
   NO_PROJECT,
   SUBAGENTS_MIN_VERSION,
   SUBAGENT_ROOM,
   TOOL_DESCRIPTION,
-  USAGE,
   ageOf,
+  askedText,
   asksSubagents,
   changedText,
   cleanInstructions,
@@ -28,18 +30,25 @@ import {
   greetingText,
   hasShrunk,
   healthText,
+  helpText,
   holdsIn,
   installOf,
   instructionsFor,
   isAutoUpdated,
+  isGone,
   isNoticeDue,
   isOlder,
+  isOwnPrompt,
   isStronger,
   isUnfinished,
   levelOf,
+  notAskedText,
+  nowNeedsText,
+  nowText,
   nudgeText,
   offGreeting,
   offReport,
+  offeredText,
   projectOf,
   readyHint,
   readyText,
@@ -58,6 +67,7 @@ import {
   subagentNudgeText,
   subagentThresholdOf,
   subagentsLine,
+  takesConsent,
   taskOf,
   thresholdsOf,
   toastText,
@@ -183,9 +193,147 @@ test('project before a setting changes it for the project only', () => {
     why: 'Give one setting and one value.',
   })
   expect(requestOf('project colour blue')).toEqual({ kind: 'refuse', why: 'There is no setting "colour".' })
+})
 
-  expect(USAGE).toContain(
-    "/compact-warning reset: back to the defaults\n/compact-warning project stop 300k: any setting, for this project only\n/compact-warning project reset: remove this project's settings",
+test('help, --help, -h and ? ask for the help list, also after project', () => {
+  for (const args of ['help', '--help', '-h', '?', ' HELP ', 'project help', 'project -h', 'help stop']) {
+    expect(requestOf(args)).toEqual({ kind: 'help' })
+  }
+
+  // A word that only looks like one is no request for help.
+  expect(requestOf('helpme')).toEqual({ kind: 'refuse', why: 'There is no setting "helpme".' })
+  expect(requestOf('stop help')).toEqual({
+    kind: 'refuse',
+    why: 'Give stop a percentage such as 80%, or a token count such as 250k.',
+  })
+})
+
+test('the help list shows each setting with its value now and its default, and the commands', () => {
+  const commands = [
+    '| Command | What it does |',
+    '| --- | --- |',
+    '| `/compact-warning` | the report |',
+    '| `/compact-warning now` | get a /compact line now, without waiting for a nudge |',
+    "| `/compact-warning reset` | put this machine's settings back to the defaults |",
+    "| `/compact-warning project reset` | remove this project's settings |",
+    '| `/compact-warning help` | this list |',
+  ]
+
+  expect(helpText(DEFAULT_SETTINGS)).toBe(
+    [
+      'Usage: `/compact-warning [project] <setting> <value>`',
+      'For every session on this machine: `/compact-warning stop 300k`',
+      'For this project only: `/compact-warning project stop 300k`',
+      '',
+      '| Setting | Now | Default | What it does |',
+      '| --- | --- | --- | --- |',
+      '| warn | 80% | 80% | first nudge: a percentage of the limit, or a token count |',
+      '| stop | 88% | 88% | second nudge, in the same two forms |',
+      '| reserve | 30k | 30k | room kept for the hand-over on a small window |',
+      '| unattended | off | off | on: compact without asking |',
+      '| subagents | on | on | off: leave subagents alone |',
+      '',
+      ...commands,
+    ].join('\n'),
+  )
+
+  const changed = withSettings({
+    warn: tokens(250_000),
+    stop: percent(65),
+    reserveTokens: 0,
+    isUnattended: true,
+    isForSubagents: false,
+  })
+
+  expect(helpText(changed).split('\n').slice(4)).toEqual([
+    '| Setting | Now | Default | What it does |',
+    '| --- | --- | --- | --- |',
+    '| warn | 250k | 80% | first nudge: a percentage of the limit, or a token count |',
+    '| stop | 65% | 88% | second nudge, in the same two forms |',
+    '| reserve | 0 | 30k | room kept for the hand-over on a small window |',
+    '| unattended | on | off | on: compact without asking |',
+    '| subagents | off | on | off: leave subagents alone |',
+    '',
+    ...commands,
+  ])
+})
+
+test('now asks for a compaction at once, alone, and never for a project', () => {
+  expect(requestOf('now')).toEqual({ kind: 'now' })
+  expect(requestOf('  NOW ')).toEqual({ kind: 'now' })
+  expect(requestOf('now please')).toEqual({
+    kind: 'refuse',
+    why: 'Run /compact-warning now alone: now takes no value.',
+  })
+  expect(requestOf('now 5 6')).toEqual({
+    kind: 'refuse',
+    why: 'Run /compact-warning now alone: now takes no value.',
+  })
+  expect(requestOf('project now')).toEqual({
+    kind: 'refuse',
+    why: 'Run /compact-warning now without project: now is not a setting.',
+  })
+  expect(requestOf('project now 5')).toEqual({
+    kind: 'refuse',
+    why: 'Run /compact-warning now without project: now is not a setting.',
+  })
+})
+
+test('now can ask Claude from Claude Code 2.1.333 on, with consent', () => {
+  expect(CONSENT_MIN_VERSION).toBe('2.1.333')
+  expect(takesConsent('2.1.325')).toBe(false)
+  expect(takesConsent('2.1.332')).toBe(false)
+  expect(takesConsent('2.1.333')).toBe(true)
+  expect(takesConsent('2.1.337')).toBe(true)
+  expect(takesConsent('2.2.0')).toBe(true)
+  // A version that cannot be read holds nothing back.
+  expect(takesConsent(undefined)).toBe(true)
+  expect(takesConsent('nightly')).toBe(true)
+  expect(NOW_CONSENT).toBe('Typed /compact-warning now')
+})
+
+test('the mod tells its own prompts from the others', () => {
+  expect(isOwnPrompt({ kind: 'plugin', name: 'compact-warning' }, 'compact-warning')).toBe(true)
+  expect(isOwnPrompt({ kind: 'plugin', name: 'compact-warning', asUser: true }, 'compact-warning')).toBe(true)
+  expect(isOwnPrompt({ kind: 'plugin', name: 'other-mod' }, 'compact-warning')).toBe(false)
+  expect(isOwnPrompt({ kind: 'composer' }, 'compact-warning')).toBe(false)
+})
+
+test('the prompt of now asks for the state and a proposal, and for new instructions over old ones', () => {
+  const fresh =
+    "[compact-warning] The user ran /compact-warning now: they want to compact this conversation now. The context is at 12% of the point where auto-compaction fires (116k of 967k tokens). Start no new piece of work. Write the session's state where the project keeps it (a status document, a commit). If the project has no such place, create none: let your instructions say what state the summary must keep. Then call the tool mcp__compact-warning__propose_compact with the instructions for the summary, and end your turn. Load the tool with ToolSearch if its schema is not loaded."
+
+  expect(nowText(gaugeOf(116_040, LARGE), false)).toBe(fresh)
+  expect(nowText(null, false)).toBe(
+    fresh.replace(' The context is at 12% of the point where auto-compaction fires (116k of 967k tokens).', ''),
+  )
+  expect(nowText(gaugeOf(116_040, LARGE), true)).toBe(
+    `${fresh} A proposal from earlier is stored, and the conversation has moved on since: write new instructions for the state as it is now.`,
+  )
+  // The nudge asks for the same hand-over, from the same words.
+  expect(nudgeText('stop', gaugeOf(900, 1000), false)).toContain(
+    "At the breakpoint, write the session's state where the project keeps it",
+  )
+})
+
+test('now tells the person what comes next', () => {
+  expect(askedText(false)).toBe(
+    'Asked Claude to write down its state and propose a compaction. When its turn ends, the /compact line comes into the prompt box.',
+  )
+  expect(askedText(true)).toBe(
+    'Asked Claude to write down its state and propose a compaction. When its turn ends, the mod compacts the conversation, and Claude goes on.',
+  )
+  expect(notAskedText('a Stop stands')).toBe(
+    'Could not ask Claude for a proposal. Ask Claude yourself to propose a compaction. Claude Code said: a Stop stands',
+  )
+  expect(nowNeedsText('2.1.332')).toBe(
+    'Asking Claude for a proposal needs Claude Code 2.1.333 or later, and this is 2.1.332. Ask Claude yourself to propose a compaction.',
+  )
+  expect(offeredText(true)).toBe(
+    'Ready to compact: the /compact line is in the prompt box. Press Enter to run it.',
+  )
+  expect(offeredText(false)).toBe(
+    'Ready to compact. Type /compact and press Enter: the saved instructions are used.',
   )
 })
 
@@ -303,8 +451,8 @@ test('the command refuses what it cannot read, and says why', () => {
   })
   expect(requestOf('stop 300k now')).toEqual({ kind: 'refuse', why: 'Give one setting and one value.' })
   expect(requestOf('colour blue')).toEqual({ kind: 'refuse', why: 'There is no setting "colour".' })
-  expect(USAGE).toContain('/compact-warning stop 88%')
-  expect(USAGE).toContain('/compact-warning subagents off')
+  // The name of a setting in the store is not the word the person types.
+  expect(requestOf('reserveTokens 30k')).toEqual({ kind: 'refuse', why: 'There is no setting "reservetokens".' })
 })
 
 test('the subagent part needs a newer Claude Code than the rest, and says so', () => {
@@ -323,8 +471,8 @@ test('the subagent part needs a newer Claude Code than the rest, and says so', (
   expect(subagentsLine(withSettings({ isForSubagents: false }), '2.1.325')).toBe(undefined)
 
   const lines = reportText({ ...REPORT, engineVersion: '2.1.325' }).split('\n')
-  expect(lines[6]).toBe('Claude Code: 2.1.325')
-  expect(lines[7]).toBe('Subagents: not asked on this Claude Code. That part needs 2.1.326 or later.')
+  expect(lines[5]).toBe('Claude Code: 2.1.325')
+  expect(lines[6]).toBe('Subagents: not asked on this Claude Code. That part needs 2.1.326 or later.')
 })
 
 test('a subagent is compacted where the main conversation would be, in its own window', () => {
@@ -654,9 +802,9 @@ test('the report says how updates arrive, and names the marketplace in the fix',
   )
 
   const lines = reportText({ ...REPORT, updates: byHand }).split('\n')
-  expect(lines[6]).toBe('Claude Code: 2.1.326')
-  expect(lines[7]).toBe(updatesText(byHand))
-  expect(lines[8]).toBe('Proposal: none')
+  expect(lines[5]).toBe('Claude Code: 2.1.326')
+  expect(lines[6]).toBe(updatesText(byHand))
+  expect(lines[7]).toBe('Proposal: none')
 })
 
 test('the report is one fact to a line', () => {
@@ -666,8 +814,7 @@ test('the report is one fact to a line', () => {
       'Context: 116k of 967k tokens, 12% of auto-compact',
       'Nudges: at 774k and 851k tokens, none sent yet',
       'Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on',
-      'To change one: /compact-warning stop 300k',
-      'For this project only: /compact-warning project stop 300k',
+      'Settings and commands: /compact-warning help',
       'Claude Code: 2.1.326',
       'Proposal: none',
     ].join('\n'),
@@ -693,6 +840,31 @@ test('the report is one fact to a line', () => {
   ).toContain('Context: 164k of 200k tokens, 82% of the window (auto-compact is off)')
 })
 
+test('where now can ask Claude, the report says how to get a proposal, and a new one for an old one', () => {
+  const asking = { ...REPORT, engineVersion: '2.1.333' }
+  const old = { instructions: 'Keep the plan.', tokens: 96_000, isHandedOver: true }
+
+  expect(reportText(asking).split('\n').slice(-2)).toEqual([
+    'Claude Code: 2.1.333',
+    'Proposal: none. For one now: /compact-warning now',
+  ])
+  expect(reportText({ ...asking, proposal: old }).split('\n').slice(-2)).toEqual([
+    'Proposal: ready for /compact, saved 20k tokens ago. For a new one: /compact-warning now',
+    'Keep the plan.',
+  ])
+  // A fresh proposal needs no new one.
+  const fresh = { ...old, tokens: 112_000, isHandedOver: false }
+  expect(reportText({ ...asking, proposal: fresh }).split('\n').slice(-2)).toEqual([
+    'Proposal: stored, offered when the turn ends',
+    'Keep the plan.',
+  ])
+  // Before 2.1.333 now cannot ask, and the report does not offer it.
+  expect(reportText({ ...REPORT, engineVersion: '2.1.332', proposal: old }).split('\n').slice(-2)).toEqual([
+    'Proposal: ready for /compact, saved 20k tokens ago',
+    'Keep the plan.',
+  ])
+})
+
 test('the report names each folder that sets something, outermost first', () => {
   const layers: Layer[] = [
     { folder: '/work', stored: { isUnattended: true } },
@@ -700,17 +872,16 @@ test('the report names each folder that sets something, outermost first', () => 
   ]
   const settings = settingsOf(undefined, layers)
 
-  expect(reportText({ ...REPORT, settings, layers }).split('\n').slice(3, 8)).toEqual([
+  expect(reportText({ ...REPORT, settings, layers }).split('\n').slice(3, 7)).toEqual([
     'Settings: warn 80%, stop 300k, reserve 30k, unattended on, subagents on',
     'Set for /work: unattended on',
     'Set for this project: stop 300k, unattended on',
-    'To change one: /compact-warning stop 300k',
-    'For this project only: /compact-warning project stop 300k',
+    'Settings and commands: /compact-warning help',
   ])
 
-  // A session without a project has no line for one.
+  // A session without a project has no folder to name.
   const lines = reportText({ ...REPORT, project: undefined }).split('\n')
-  expect(lines[4]).toBe('To change one: /compact-warning stop 300k')
+  expect(lines[4]).toBe('Settings and commands: /compact-warning help')
   expect(lines[5]).toBe('Claude Code: 2.1.326')
 })
 
@@ -720,6 +891,11 @@ test('old instructions reach the summary with a caveat', () => {
   expect(ageOf(proposal, gaugeOf(804_000, LARGE))).toBe(4000)
   expect(ageOf({ ...proposal, tokens: null }, gaugeOf(804_000, LARGE))).toBe(0)
   expect(ageOf(proposal, null)).toBe(0)
+  // Less than half of the context it was proposed at: compacted, cleared or rewound since.
+  expect(isGone(proposal, gaugeOf(399_999, LARGE))).toBe(true)
+  expect(isGone(proposal, gaugeOf(400_000, LARGE))).toBe(false)
+  expect(isGone({ ...proposal, tokens: null }, gaugeOf(10, LARGE))).toBe(false)
+  expect(isGone(proposal, null)).toBe(false)
   expect(instructionsFor(proposal, gaugeOf(804_000, LARGE))).toBe('Keep the plan.')
   expect(instructionsFor(proposal, gaugeOf(820_300, LARGE))).toBe(
     'Keep the plan.\n\n(These instructions were written about 20k tokens of conversation ago. Where the later conversation differs from them, the later conversation wins.)',
