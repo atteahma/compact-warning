@@ -76,12 +76,15 @@ KEYS: Final[dict[str, bytes]] = {
     "enter": b"\r",
     "escape": b"\x1b",
     "tab": b"\t",
+    "shift-tab": b"\x1b[Z",
+    "backspace": b"\x7f",
     "up": b"\x1b[A",
     "down": b"\x1b[B",
     "left": b"\x1b[D",
     "right": b"\x1b[C",
     "ctrl-c": b"\x03",
     "ctrl-l": b"\x0c",
+    "ctrl-x": b"\x18",
 }
 
 

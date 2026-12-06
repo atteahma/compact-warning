@@ -230,9 +230,15 @@ install, also for one with a default. The settings live in the mod's store inste
 
 `SETTING_FACTS` in `hooks/logic.ts` holds each setting once: the word the person types,
 what it does, the values it takes, how to read a typed value, and how to write a value.
-The default is in `DEFAULT_SETTINGS`. The parser, its refusals, `settingsText` and the
-help list all read these. A new setting needs an entry in both, its field in `Settings`,
-and its check in `storedOf`, which reads the store.
+The default is in `DEFAULT_SETTINGS`. The parser, its refusals, `settingsText`, the help
+list, the typeahead and the pane all read these. A new setting needs an entry in both, its
+field in `Settings`, and its check in `storedOf`, which reads the store.
+
+The other commands live in `COMMAND_MEANINGS`, each with what it does. The help list lists
+them all. The typeahead's rows name which commands stand first, and which after `project`;
+each takes its description from the record, through `meaningOf`, whose argument is typed by
+the record's keys, so a word the record lacks is a type error. A test checks that every word
+a typeahead row writes is one the parser takes in that place.
 
 ### The help list
 
@@ -252,6 +258,126 @@ beside its default. A refusal prints its sentence, then the same list.
 - **A blank line shows as one.** The terminal draws a blank line after a refusal's sentence,
   after the usage lines, and between the two tables. Lines with no blank line between them,
   such as the report's, draw one under the other.
+
+### The typeahead
+
+While the person types the words after `/compact-warning`, the `prompt.autocomplete` hook
+adds rows to the typeahead. `suggestionsFor` in `hooks/logic.ts` decides which:
+
+| Where the word stands | Rows |
+|---|---|
+| First word | The five settings, `now`, `help`, `reset`, `project`, `settings`. |
+| After `project` | The five settings, `reset`, `settings`. |
+| The value of `unattended` or `subagents` | `on` and `off`, the current one marked `· now`. |
+| Anywhere else | None. |
+
+- **The rows start at the first letter.** Claude Code raises the event only for a token that
+  is not empty (`PromptAutocompleteInput.token`: "never empty"), so after
+  `/compact-warning ` and nothing more the person sees only the argument hint.
+- **A setting's row shows its summary and its value now,** such as `second nudge · now
+  88%`. Taking it writes the word and a space, so the value comes next. A word that ends
+  the command, such as `now` or `off`, is written without the space.
+- **The event fires on every keystroke of every prompt.** The hook passes any draft on at
+  once, reading nothing, unless the text before the token starts with `/compact-warning`, in
+  any case and after optional whitespace, followed by whitespace (`isCommandDraft`). So
+  `/compact-warning project ` counts, and the cursor inside the command's own name gets no
+  rows of the mod's. A test counts the readings of the
+  settings to show that another draft costs none.
+- **The rows join what the other plugins gave,** after theirs. A failure keeps theirs, and
+  shows as an error in the status line, as any hook of the mod does. No test reaches that
+  guard: the settings it reads count anything unreadable as not set, and the rest is pure.
+- **What the terminal does with them, seen on 2.1.337.** The rows draw dim above the prompt
+  box, unhighlighted. Tab takes the first row. Down puts a pointer on a row, and Tab takes
+  that one. The dim argument hint goes once a letter is typed, so it never meets the rows.
+- **The test kit raises the event, but its types have no call for it** on `$.prompt`. The
+  tests reach it through a cast, which the test file says.
+- **No version gate.** The types of 2.1.325 take the hook, and its engine has the event and
+  its checks. Only 2.1.337 was seen drawing the rows.
+
+### The settings pane
+
+`/compact-warning settings` opens a pane in which the person changes the settings with
+fields. `project settings` opens it with this project chosen.
+
+- **One path for a change.** A field's handler builds the command's words (`paneArgs`), reads
+  them with the command's parser (`paneRequestOf`, which answers a change or a refusal), and
+  saves them with `applyChange`, which the command uses too. So a wrong value gets the
+  parser's refusal, and nothing changes.
+- **A change goes where the pane last drew, or is refused.** `scopeIn` gives the scope the
+  pane draws: the one the person chose, but the machine when the session has no project. The
+  render's handlers carry the scope and project it drew. A change reads the project afresh
+  (`applyChange` takes that reading); when the pane drew a project and the session is in
+  another folder now, or in none, the change is refused (`drawnRequestOf`): nothing is saved,
+  and the pane draws again for where the session is. A change for the machine goes to the
+  machine wherever the session is. The person acted on what the pane showed, so after a
+  change the chosen scope is the one drawn.
+- **An outcome shows only where it was made.** `PaneResult.place` records the scope and
+  project the pane draws after the change; a later drawing for another place leaves it out.
+- **No event tells the mod of a `/cd`.** The types of 2.1.337 and 2.1.325 take a hook on
+  `classic.CwdChanged`, but in a real 2.1.337 session a `/cd` did not raise it for the mod.
+  The pane draws the new folder at its next redraw once the settings are read again: the
+  cache lasts 10 seconds, and a change or a command reads afresh. Until then the refusal
+  above keeps a change from going anywhere the pane did not show.
+- **A save that fails says so on its row.** The field keeps the typed text, and the failure
+  shows in the status line, as any failure of the mod does.
+- **What it shows.** A `Select` for where a change goes (this machine, or this project when
+  the session has one), then each setting in the order of `SETTING_FACTS`: an `Input` for
+  `warn`, `stop` and `reserve`, a `Select` of on and off for the other two. For the
+  machine, a field shows the machine's value, the default where it sets none; for the
+  project, the value in force here. A dim note gives the default, whether this project sets
+  the value itself (`set here` or `not set here`, project only), and the setting's summary.
+  Then a Button that resets the chosen scope, and one that closes.
+- **Inline, the pane shows few rows.** `rows` asks for the body's rows, and the pane opens that
+  tall, up to what the layout spares. On 2.1.337 the layout spared 6 body rows at 24
+  terminal rows, 11 at 40, about 15 at 50. The pane asks for its tallest tree, 13 rows (each
+  note under its field, and an outcome); the frame fits a shorter tree, with no blank rows.
+  The surface keeps the focused element in view and moves the window by the least it can.
+  So a line on another row than the focused element can be out of view.
+- **So the outcome of a change stands on the row that made it,** in place of that setting's
+  note, in the success or warning color. A reset's outcome stands on its own line just above
+  the buttons: inserted there, it pushes the focused Button down, and the surface follows the
+  Button, so the line shows. (Beside the buttons it wrapped under them and stayed hidden.)
+  `PaneResult.row` records the row.
+- **One row per setting where the notes fit.** A field takes 22 cells, then 2 of gap, then the
+  note. `isNoteBeside` checks the longest note of the scope shown: 36 for the machine, 51 for
+  the project, so 60 and 75 body columns. An 80-column terminal gives the inline body 78, so
+  both scopes take one row a setting, 7 rows in all: at 80×24 the scope and all five fields
+  show at open, and Tab brings the buttons in. A pane docks beside the transcript only in
+  the fullscreen layout, from 110 columns (`UiOpenResult`), and is inline otherwise, at any
+  width. Docked in a 130-column terminal it has 57 columns, so there each note stands under
+  its field; the dock has the height for it.
+- **A scroll as a safety net.** An outcome beside its field can wrap to a second line, under
+  the field. After a change the mod calls `$.ui.scroll` to the row's key, with `nearest`, so
+  that the row shows whole without moving the focused field out of view. A scroll asked at
+  once scrolls the tree before the redraw and does nothing, so it waits `REVEAL_AFTER_MS`
+  (150 ms) first. The pane works without it: a failure is caught. The test kit has no
+  implementation behind `$.ui.scroll`, so the tests show only that.
+- **State.** The chosen scope and the last outcome live in the `settingsPane` atom
+  (`SettingsPane` in `types/index.d.ts`). Opening the pane clears the outcome; so does a new
+  scope.
+- **A refused field keeps what the person typed.** `PaneResult.typed` holds it, and the field
+  draws it, with the refusal on its row. The cursor stands where the person left it, so they
+  correct their own text: after `80` is refused, `%` and Enter give `Set stop to 80%.` After
+  a change that took, a new scope or a new opening, a field shows the value in force.
+- **Each `Input` is keyed by a count of the changes (`serial`).** The terminal empties an
+  `Input` when it submits, and draws its `value` again only when the hook draws a different
+  one. Under a new key it draws the value it is given. The keyboard stays on the field. The
+  cursor keeps its offset, cut to the end of the new text: after `300000` is written as
+  `300k`, it stands at the end.
+- **A pane the surface does not place is closed again.** `$.ui.open` answers `isPlaced: false`
+  for a pane that stays open, undrawn, until a surface that places it attaches. The command
+  then closes it, and says it could not open.
+- **A failure draws one line.** The render hook is guarded: a failure shows in the status
+  line, and the pane draws one line that names it and says what to do. No test reaches it:
+  the test kit skips a stand-in that throws and answers in its place.
+- **Labels are bare words.** The surface writes a field's label followed by `: `.
+- **The scope `Select` takes no `autoFocus`.** Focused, it draws its choices open, two rows
+  more. The first Tab reaches it.
+- **Keys, seen on 2.1.337.** Tab and Shift+Tab walk the fields. On a `Select`, Down and Enter
+  pick. In an `Input`, Enter submits. On a Button, Enter presses it. Escape closes the pane
+  (`closeOnEscape`).
+- **No version gate.** The types of 2.1.325 take `$.ui.open`, the `Pane` hook and the
+  elements, and its engine has `ui.open`. Only 2.1.337 was seen drawing the pane.
 
 ## The files
 
@@ -274,14 +400,16 @@ beside its default. A refusal prints its sentence, then the same list.
 | `session.start` | Registers the command and the tool, checks the floor, runs the start check, shows the start line. |
 | `tool.call` | Reads the context after each tool, and adds a nudge to the result. Notes the background tasks that tools start. After a subagent's tool, reads the subagent's context and sends it the request for its instructions. Stores a proposal: the main conversation's, or a subagent's under its id. |
 | `prompt.submit` | Does the same at a prompt, and reminds the model while a proposal waits. A prompt that the mod sent itself gets no notes. Forgets a background task when its notification says it ended. |
+| `prompt.autocomplete` | Adds typeahead rows for the words after `/compact-warning`. Passes every other draft on at once. |
 | `turn.complete` | Hands the proposal over: fills the prompt box, or compacts when `unattended` is on. At the end of a subagent's run, forgets what it held for that subagent. |
 | `session.compact` | Passes the proposal on when you typed no instructions, and a subagent's proposal to that subagent's compaction. Refuses a summary computed ahead of time. Clears the state afterwards. |
 | `session.end` | Clears the state on `/clear`. |
 | `session.measure` | Redraws the status line. |
-| `command.run` | Answers `/compact-warning`: the report, a change to a setting of the machine or of the project, `now`, or the help list. For `now` it offers a fresh proposal at once, or asks the model for one. A refusal answers with the help list. |
-| `ui.render` | Draws the start line and the "Ready to compact" row. |
+| `command.run` | Answers `/compact-warning`: the report, a change to a setting of the machine or of the project, `now`, the help list, or `settings`, which opens the settings pane. For `now` it offers a fresh proposal at once, or asks the model for one. A refusal answers with the help list. |
+| `ui.render` | Draws the start line, the "Ready to compact" row, and the settings pane. |
 
-Every hook passes its event on unchanged when the mod's own work fails.
+Every hook passes its event on unchanged when the mod's own work fails. The settings pane has
+no event to pass on: there the failure draws one line that names it.
 
 ## Where the nudges come
 

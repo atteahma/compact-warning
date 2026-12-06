@@ -21,6 +21,7 @@ import {
   changedText,
   cleanInstructions,
   compactLine,
+  drawnRequestOf,
   endedIn,
   errorToast,
   folderKey,
@@ -35,28 +36,42 @@ import {
   installOf,
   instructionsFor,
   isAutoUpdated,
+  isCommandDraft,
   isGone,
+  isSamePlace,
+  isNoteBeside,
   isNoticeDue,
   isOlder,
   isOwnPrompt,
   isStronger,
   isUnfinished,
   levelOf,
+  nextPlaceOf,
   notAskedText,
+  notSavedText,
   nowNeedsText,
   nowText,
   nudgeText,
   offGreeting,
   offReport,
   offeredText,
+  paneArgs,
+  paneOpenedText,
+  panePlaceOf,
+  paneRequestOf,
+  paneRowsOf,
   projectOf,
   readyHint,
   readyText,
   refusalOf,
   reportText,
   requestOf,
+  resetLabel,
+  scopeIn,
   runningOf,
   runningText,
+  scopeOptionsOf,
+  scrollTargetOf,
   settingsOf,
   settingsText,
   statusText,
@@ -67,6 +82,7 @@ import {
   subagentNudgeText,
   subagentThresholdOf,
   subagentsLine,
+  suggestionsFor,
   takesConsent,
   taskOf,
   thresholdsOf,
@@ -208,15 +224,77 @@ test('help, --help, -h and ? ask for the help list, also after project', () => {
   })
 })
 
+test('settings opens the pane, with the project chosen after project, and takes no value', () => {
+  expect(requestOf('settings')).toEqual({ kind: 'settings', scope: 'machine' })
+  expect(requestOf(' Project SETTINGS ')).toEqual({ kind: 'settings', scope: 'project' })
+  expect(requestOf('settings stop')).toEqual({
+    kind: 'refuse',
+    why: 'Run /compact-warning settings alone, or after project: settings takes no value.',
+  })
+})
+
+test('the pane shows each setting with its value, its default and what it is', () => {
+  const shown = withSettings({ stop: percent(65), isUnattended: true })
+
+  // For the machine: no word about the project.
+  expect(paneRowsOf(shown, undefined)).toEqual([
+    { name: 'warn', value: '80%', choices: undefined, note: 'default 80% · first nudge' },
+    { name: 'stop', value: '65%', choices: undefined, note: 'default 88% · second nudge' },
+    { name: 'reserve', value: '30k', choices: undefined, note: 'default 30k · room for the hand-over' },
+    { name: 'unattended', value: 'on', choices: ['on', 'off'], note: 'default off · compact without asking' },
+    { name: 'subagents', value: 'on', choices: ['on', 'off'], note: 'default on · ask subagents too' },
+  ])
+  // For the project: whether it sets each value itself.
+  expect(paneRowsOf(shown, { stop: percent(65) }).map(row => row.note)).toEqual([
+    'default 80% · not set here · first nudge',
+    'default 88% · set here · second nudge',
+    'default 30k · not set here · room for the hand-over',
+    'default off · not set here · compact without asking',
+    'default on · not set here · ask subagents too',
+  ])
+})
+
+test('a note stands beside its field where every note of the scope fits on one line', () => {
+  const machine = paneRowsOf(DEFAULT_SETTINGS, undefined)
+  const project = paneRowsOf(DEFAULT_SETTINGS, {})
+
+  // The field's 22 cells, the gap's 2, and the longest note: 36 for the machine, 51 for the project.
+  expect([isNoteBeside(59, machine), isNoteBeside(60, machine)]).toEqual([false, true])
+  expect([isNoteBeside(74, project), isNoteBeside(75, project)]).toEqual([false, true])
+  // So in an 80-column terminal, whose inline body has 78, both scopes take one row a setting.
+  expect([isNoteBeside(78, machine), isNoteBeside(78, project)]).toEqual([true, true])
+  // A dock of 57 columns puts the notes under their fields.
+  expect(isNoteBeside(57, machine)).toBe(false)
+})
+
+test("the pane's words go through the command's parser, and its texts say where a change goes", () => {
+  expect(paneArgs('machine', 'stop 300k')).toBe('stop 300k')
+  expect(paneArgs('project', 'stop 300k')).toBe('project stop 300k')
+  expect(requestOf(paneArgs('project', 'reset'))).toEqual({ kind: 'reset', scope: 'project' })
+
+  expect(scopeOptionsOf(true)).toEqual([
+    { value: 'machine', label: 'this machine' },
+    { value: 'project', label: 'this project' },
+  ])
+  expect(scopeOptionsOf(false)).toEqual([{ value: 'machine', label: 'this machine' }])
+  expect(resetLabel('machine')).toBe('Back to the defaults')
+  expect(resetLabel('project')).toBe("Remove this project's settings")
+  expect(paneOpenedText(true)).toBe('The settings pane is open. Escape closes it.')
+  expect(paneOpenedText(false, 'no-surface: nothing is attached')).toBe(
+    'The settings pane could not open: no-surface: nothing is attached. To change a setting with a command: /compact-warning help',
+  )
+})
+
 test('the help list shows each setting with its value now and its default, and the commands', () => {
   const commands = [
     '| Command | What it does |',
     '| --- | --- |',
     '| `/compact-warning` | the report |',
     '| `/compact-warning now` | get a /compact line now, without waiting for a nudge |',
+    '| `/compact-warning settings` | change the settings in a pane |',
     "| `/compact-warning reset` | put this machine's settings back to the defaults |",
     "| `/compact-warning project reset` | remove this project's settings |",
-    '| `/compact-warning help` | this list |',
+    '| `/compact-warning help` | the help list |',
   ]
 
   expect(helpText(DEFAULT_SETTINGS)).toBe(
@@ -256,6 +334,209 @@ test('the help list shows each setting with its value now and its default, and t
     '',
     ...commands,
   ])
+})
+
+const CHANGED = withSettings({ stop: percent(65), isUnattended: true })
+
+test('the first word after the command gets a row for each word that can stand there', () => {
+  expect(suggestionsFor('/compact-warning ', 's', CHANGED)).toEqual([
+    { text: 'stop ', description: 'second nudge · now 65%' },
+    { text: 'subagents ', description: 'ask subagents too · now on' },
+    { text: 'settings', description: 'change the settings in a pane' },
+  ])
+  expect(suggestionsFor('/compact-warning ', 'r', CHANGED)).toEqual([
+    { text: 'reserve ', description: 'room for the hand-over · now 30k' },
+    { text: 'reset', description: "put this machine's settings back to the defaults" },
+  ])
+  // Any case and any spacing before the word.
+  expect(suggestionsFor('  /Compact-Warning   ', 'N', CHANGED)).toEqual([
+    { text: 'now', description: 'get a /compact line now, without waiting for a nudge' },
+  ])
+  expect(suggestionsFor('/compact-warning ', 'h', CHANGED)).toEqual([
+    { text: 'help', description: 'the help list' },
+  ])
+  expect(suggestionsFor('/compact-warning ', 'p', CHANGED)).toEqual([
+    { text: 'project ', description: 'change a setting for this project only' },
+  ])
+  expect(suggestionsFor('/compact-warning ', 'w', CHANGED)).toEqual([
+    { text: 'warn ', description: 'first nudge · now 80%' },
+  ])
+  expect(suggestionsFor('/compact-warning ', 'unattended', CHANGED)).toEqual([
+    { text: 'unattended ', description: 'compact without asking · now on' },
+  ])
+  expect(suggestionsFor('/compact-warning ', 'x', CHANGED)).toEqual([])
+})
+
+test('after project come the settings, reset and settings, and on and off after a setting that takes only those', () => {
+  expect(suggestionsFor('/compact-warning project ', 're', CHANGED)).toEqual([
+    { text: 'reserve ', description: 'room for the hand-over · now 30k' },
+    { text: 'reset', description: "remove this project's settings" },
+  ])
+  expect(suggestionsFor('/compact-warning project ', 'se', CHANGED)).toEqual([
+    { text: 'settings', description: 'change the settings in a pane' },
+  ])
+  // `now` and `help` do not go with project.
+  expect(suggestionsFor('/compact-warning project ', 'n', CHANGED)).toEqual([])
+  expect(suggestionsFor('/compact-warning project ', 'h', CHANGED)).toEqual([])
+
+  expect(suggestionsFor('/compact-warning unattended ', 'o', CHANGED)).toEqual([
+    { text: 'on', description: 'unattended on · now' },
+    { text: 'off', description: 'unattended off' },
+  ])
+  expect(suggestionsFor('/compact-warning project subagents ', 'of', DEFAULT_SETTINGS)).toEqual([
+    { text: 'off', description: 'subagents off' },
+  ])
+  expect(suggestionsFor('/compact-warning subagents ', 'o', DEFAULT_SETTINGS)).toEqual([
+    { text: 'on', description: 'subagents on · now' },
+    { text: 'off', description: 'subagents off' },
+  ])
+})
+
+test('anywhere else after the command the typeahead gets no rows', () => {
+  // A value typed freely, even one that starts as on and off do; a word past the value; a word past now.
+  expect(suggestionsFor('/compact-warning stop ', '3', CHANGED)).toEqual([])
+  expect(suggestionsFor('/compact-warning reserve ', 'o', CHANGED)).toEqual([])
+  expect(suggestionsFor('/compact-warning unattended on ', 'o', CHANGED)).toEqual([])
+  expect(suggestionsFor('/compact-warning now ', 'o', CHANGED)).toEqual([])
+})
+
+test('extra spaces between the words change nothing', () => {
+  expect(suggestionsFor('/compact-warning   project \t unattended  ', 'of', CHANGED)).toEqual([
+    { text: 'off', description: 'unattended off' },
+  ])
+  expect(suggestionsFor('/compact-warning  project  ', 'se', CHANGED)).toEqual([
+    { text: 'settings', description: 'change the settings in a pane' },
+  ])
+})
+
+test('every row the typeahead offers, in every place, makes a command the parser takes', () => {
+  // Every row of the typeahead after `before`, for every letter a word can start with.
+  const rowsAt = (before: string): string[] =>
+    'abcdefghijklmnopqrstuvwxyz'
+      .split('')
+      .flatMap(letter => suggestionsFor(`/compact-warning ${before}`, letter, DEFAULT_SETTINGS))
+      .map(row => row.text.trim())
+  // A setting typed freely gets a value it takes; no row offers one.
+  const FREE_VALUES: Readonly<Record<string, string>> = { warn: '80%', stop: '88%', reserve: '30k' }
+  // The commands the rows after `prefix` make: a setting's row with each value row that follows it.
+  const commandsAfter = (prefix: string): string[] =>
+    rowsAt(prefix).flatMap(word => {
+      // `project` starts a place of its own, which the second list covers.
+      const values = word === 'project' ? [] : rowsAt(`${prefix}${word} `)
+      const free = FREE_VALUES[word]
+
+      if (values.length > 0) {
+        return values.map(value => `${prefix}${word} ${value}`)
+      }
+
+      return free === undefined ? [`${prefix}${word}`] : [`${prefix}${word} ${free}`]
+    })
+
+  const first = commandsAfter('')
+  const afterProject = commandsAfter('project ')
+  expect(first.sort()).toEqual([
+    'help',
+    'now',
+    'project',
+    'reserve 30k',
+    'reset',
+    'settings',
+    'stop 88%',
+    'subagents off',
+    'subagents on',
+    'unattended off',
+    'unattended on',
+    'warn 80%',
+  ])
+  expect(afterProject.sort()).toEqual([
+    'project reserve 30k',
+    'project reset',
+    'project settings',
+    'project stop 88%',
+    'project subagents off',
+    'project subagents on',
+    'project unattended off',
+    'project unattended on',
+    'project warn 80%',
+  ])
+
+  // `project` alone needs a following word, which the rows after it give.
+  const complete = [...first.filter(command => command !== 'project'), ...afterProject]
+  expect(complete.filter(command => requestOf(command).kind === 'refuse')).toEqual([])
+})
+
+test("the pane's change goes where the pane drew it, or is refused", () => {
+  const app = panePlaceOf('project', '/work/app')
+  const machine = panePlaceOf('machine', '/work/app')
+
+  expect(app).toEqual({ scope: 'project', project: '/work/app' })
+  expect(machine).toEqual({ scope: 'machine', project: null })
+  expect(isSamePlace(app, { scope: 'project', project: '/work/app' })).toBe(true)
+  expect(isSamePlace(app, { scope: 'project', project: '/work/other' })).toBe(false)
+  expect(isSamePlace(machine, { scope: 'project', project: null })).toBe(false)
+
+  // The project the pane drew is still the session's: the change goes to it.
+  expect(drawnRequestOf(app, '/work/app', 'stop 300k')).toEqual({
+    kind: 'set',
+    scope: 'project',
+    change: { stop: tokens(300_000) },
+    said: 'Set stop to 300k for this project.',
+  })
+  // Another folder, or none: refused, and the pane draws where the session is.
+  expect(drawnRequestOf(app, '/work/other', 'reset')).toEqual({
+    kind: 'refuse',
+    why: 'The session is in another folder now, so nothing changed.',
+  })
+  expect(drawnRequestOf(app, undefined, 'warn 70%')).toEqual({
+    kind: 'refuse',
+    why: 'This session has no project folder now, so nothing changed.',
+  })
+  expect(nextPlaceOf(app, '/work/other')).toEqual({ scope: 'project', project: '/work/other' })
+  expect(nextPlaceOf(app, undefined)).toEqual({ scope: 'machine', project: null })
+  expect(nextPlaceOf(app, '/work/app')).toEqual(app)
+  // A machine change goes to the machine wherever the session is.
+  expect(drawnRequestOf(machine, '/work/other', 'stop 300k')).toEqual({
+    kind: 'set',
+    scope: 'machine',
+    change: { stop: tokens(300_000) },
+    said: 'Set stop to 300k.',
+  })
+  expect(nextPlaceOf(machine, '/work/other')).toEqual(machine)
+})
+
+test('the scroll after a change targets the row that made it, by its key', () => {
+  expect(scrollTargetOf('stop')).toEqual({ in: 'compact-warning-settings', to: { key: 'row-stop' } })
+  expect(scrollTargetOf('buttons')).toEqual({ in: 'compact-warning-settings', to: { key: 'row-buttons' } })
+  expect(notSavedText('the disk is full')).toBe('Could not save the change: the disk is full')
+})
+
+test("the pane's words give a change or a refusal, never another request", () => {
+  expect(paneRequestOf('project', 'stop 300k')).toEqual({
+    kind: 'set',
+    scope: 'project',
+    change: { stop: tokens(300_000) },
+    said: 'Set stop to 300k for this project.',
+  })
+  expect(paneRequestOf('machine', 'reset')).toEqual({ kind: 'reset', scope: 'machine' })
+  expect(paneRequestOf('machine', 'stop lots')).toEqual({
+    kind: 'refuse',
+    why: 'Give stop a percentage such as 80%, or a token count such as 250k.',
+  })
+  // Words that are no change, which the pane never sends, are refused as such.
+  expect(paneRequestOf('machine', 'now')).toEqual({ kind: 'refuse', why: '"now" is not a change to a setting.' })
+  expect(scopeIn('project', true)).toBe('project')
+  expect(scopeIn('project', false)).toBe('machine')
+  expect(scopeIn('machine', true)).toBe('machine')
+})
+
+test('only a draft that starts with the command and a space is the typeahead business of the mod', () => {
+  expect(isCommandDraft('/compact-warning ')).toBe(true)
+  expect(isCommandDraft('  /COMPACT-WARNING\tstop 3')).toBe(true)
+  expect(isCommandDraft('/compact-warning')).toBe(false)
+  expect(isCommandDraft('/compact-warnings ')).toBe(false)
+  expect(isCommandDraft('/compact ')).toBe(false)
+  expect(isCommandDraft('please /compact-warning ')).toBe(false)
+  expect(isCommandDraft('')).toBe(false)
 })
 
 test('now asks for a compaction at once, alone, and never for a project', () => {

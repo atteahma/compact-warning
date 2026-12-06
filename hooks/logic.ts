@@ -3,7 +3,7 @@
 
 import type { AgentInfo, AgentStatus, PromptOrigin } from 'claude-code'
 
-import type { Gauge, Proposal, Told } from '../types'
+import type { Gauge, PanePlace, Proposal, Scope, Told } from '../types'
 
 export const TOOL_NAME = 'propose_compact'
 /** The tool's full name, as the model calls it. */
@@ -258,16 +258,20 @@ function onOffIn(text: string): boolean | undefined {
 }
 
 /**
- * What the mod knows of one setting. The parser, the report and the help list
- * read it; its default is in `DEFAULT_SETTINGS`.
+ * What the mod knows of one setting. The parser, the report, the help list
+ * and the typeahead read it; its default is in `DEFAULT_SETTINGS`.
  */
 type SettingFacts<K extends keyof Settings> = {
   /** The word the person types. */
   name: string
   /** What it does, in a few words. */
   meaning: string
+  /** What it is, in two or three words, for a row too short for the meaning. */
+  summary: string
   /** The values it takes, as a refusal names them: "Give <name> <form>." */
   form: string
+  /** The only values it takes, as typed; undefined for a value typed freely. */
+  choices?: readonly string[]
   /** Reads a typed value; undefined when it does not fit. */
   parse: (text: string) => Settings[K] | undefined
   /** Writes a value as the report and the help list show it. */
@@ -276,12 +280,14 @@ type SettingFacts<K extends keyof Settings> = {
 
 const MARK_FORM = 'a percentage such as 80%, or a token count such as 250k'
 const ON_OFF_FORM = 'the value on or off'
+const ON_OFF: readonly string[] = ['on', 'off']
 
 /** Each setting's facts, in the order the report and the help list name them. */
 const SETTING_FACTS: { readonly [K in keyof Settings]: SettingFacts<K> } = {
   warn: {
     name: 'warn',
     meaning: 'first nudge: a percentage of the limit, or a token count',
+    summary: 'first nudge',
     form: MARK_FORM,
     parse: markIn,
     text: markText,
@@ -289,6 +295,7 @@ const SETTING_FACTS: { readonly [K in keyof Settings]: SettingFacts<K> } = {
   stop: {
     name: 'stop',
     meaning: 'second nudge, in the same two forms',
+    summary: 'second nudge',
     form: MARK_FORM,
     parse: markIn,
     text: markText,
@@ -296,6 +303,7 @@ const SETTING_FACTS: { readonly [K in keyof Settings]: SettingFacts<K> } = {
   reserveTokens: {
     name: 'reserve',
     meaning: 'room kept for the hand-over on a small window',
+    summary: 'room for the hand-over',
     form: 'a token count such as 30k, or 0 for none',
     parse: countIn,
     text: tokensText,
@@ -303,14 +311,18 @@ const SETTING_FACTS: { readonly [K in keyof Settings]: SettingFacts<K> } = {
   isUnattended: {
     name: 'unattended',
     meaning: 'on: compact without asking',
+    summary: 'compact without asking',
     form: ON_OFF_FORM,
+    choices: ON_OFF,
     parse: onOffIn,
     text: onOff,
   },
   isForSubagents: {
     name: 'subagents',
     meaning: 'off: leave subagents alone',
+    summary: 'ask subagents too',
     form: ON_OFF_FORM,
+    choices: ON_OFF,
     parse: onOffIn,
     text: onOff,
   },
@@ -344,14 +356,12 @@ function changeOf<K extends keyof Settings>(
   return { change, shown: facts.text(value) }
 }
 
-/** Where a change goes: the machine's settings, or the project's. */
-export type Scope = 'machine' | 'project'
-
 /** What `/compact-warning <args>` asks for. */
 export type Request =
   | { kind: 'report' }
   | { kind: 'help' }
   | { kind: 'now' }
+  | { kind: 'settings'; scope: Scope }
   | { kind: 'reset'; scope: Scope }
   | { kind: 'set'; scope: Scope; change: StoredSettings; said: string }
   | { kind: 'refuse'; why: string }
@@ -362,6 +372,8 @@ export type Change = Extract<Request, { kind: 'reset' | 'set' }>
 /** The word that asks for a compaction now, rather than at a nudge. */
 const NOW = 'now'
 const HELP = 'help'
+/** The word that opens the settings pane. */
+const SETTINGS = 'settings'
 /** The words that ask for the help list. */
 const HELP_WORDS: ReadonlySet<string> = new Set([HELP, '--help', '-h', '?'])
 
@@ -387,6 +399,15 @@ export function requestOf(args: string): Request {
   // Whatever follows: someone who asks for help gets it.
   if (HELP_WORDS.has(name)) {
     return { kind: 'help' }
+  }
+
+  if (name === SETTINGS) {
+    return value === ''
+      ? { kind: 'settings', scope }
+      : {
+          kind: 'refuse',
+          why: `Run /${COMMAND} ${SETTINGS} alone, or after project: ${SETTINGS} takes no value.`,
+        }
   }
 
   // `now` acts on this session at once: it is not a setting, and takes no value.
@@ -433,14 +454,104 @@ export function settingsText(stored: StoredSettings): string {
   }).join(', ')
 }
 
-/** The other commands, each with what it does, for the help list. */
-const OTHER_COMMANDS: ReadonlyArray<{ args: string; meaning: string }> = [
-  { args: '', meaning: 'the report' },
-  { args: NOW, meaning: 'get a /compact line now, without waiting for a nudge' },
-  { args: 'reset', meaning: "put this machine's settings back to the defaults" },
-  { args: 'project reset', meaning: "remove this project's settings" },
-  { args: HELP, meaning: 'this list' },
-]
+const PROJECT = 'project'
+/** The word that puts settings back. */
+export const RESET = 'reset'
+
+/**
+ * The other commands, by their words after `/compact-warning`, each with what
+ * it does, in the order the help list names them. The help list and the
+ * typeahead read it.
+ */
+const COMMAND_MEANINGS = {
+  '': 'the report',
+  [NOW]: 'get a /compact line now, without waiting for a nudge',
+  [SETTINGS]: 'change the settings in a pane',
+  [RESET]: "put this machine's settings back to the defaults",
+  [`${PROJECT} ${RESET}` as const]: "remove this project's settings",
+  [HELP]: 'the help list',
+} as const
+
+/** The words of a command that `COMMAND_MEANINGS` holds. */
+type CommandArgs = keyof typeof COMMAND_MEANINGS
+
+// The record's own order: no key looks like a number, so the keys keep the order written.
+const OTHER_COMMANDS = Object.keys(COMMAND_MEANINGS) as readonly CommandArgs[]
+
+/** What `project` before a setting does, for the typeahead. */
+const PROJECT_MEANING = 'change a setting for this project only'
+
+/** What a command does. A word that no command has is a type error. */
+function meaningOf(args: CommandArgs): string {
+  return COMMAND_MEANINGS[args]
+}
+
+/** One row the mod adds to the typeahead, as `prompt.autocomplete` takes it. */
+export type Suggestion = { text: string; description: string }
+
+// The command and the whitespace after it, in any case, at the start of the draft.
+const COMMAND_TYPED = new RegExp(`^\\s*/${COMMAND}\\s`, 'i')
+
+/** True when a draft starts with this mod's command: only then is the typeahead its business. */
+export function isCommandDraft(text: string): boolean {
+  return COMMAND_TYPED.test(text)
+}
+
+function settingRow(key: keyof Settings, settings: Settings): Suggestion {
+  const facts = SETTING_FACTS[key]
+
+  // A setting is followed by its value, so taking its row writes the space too.
+  return { text: `${facts.name} `, description: `${facts.summary} · now ${valueText(key, settings[key])}` }
+}
+
+/** A command word's typeahead row: the word, and what its command does. */
+function commandRow(word: string, args: CommandArgs): Suggestion {
+  return { text: word, description: meaningOf(args) }
+}
+
+/**
+ * The typeahead rows for the word being typed after `/compact-warning`.
+ * `before` is the draft before that word, and must pass `isCommandDraft`;
+ * `token` is the word as typed so far. The rows are the words that can stand
+ * there and start with `token`: the first word, a setting after `project`, or
+ * on and off for a setting that takes only those. Anywhere else, none.
+ */
+export function suggestionsFor(before: string, token: string, settings: Settings): Suggestion[] {
+  const words = before.trim().toLowerCase().split(/\s+/).slice(1)
+  const isProject = words[0] === PROJECT
+  const named = isProject ? words.slice(1) : words
+  const settingRows = SETTING_KEYS.map(key => settingRow(key, settings))
+  let rows: Suggestion[] = []
+
+  if (words.length === 0) {
+    rows = [
+      ...settingRows,
+      commandRow(NOW, NOW),
+      commandRow(HELP, HELP),
+      commandRow(RESET, RESET),
+      { text: `${PROJECT} `, description: PROJECT_MEANING },
+      commandRow(SETTINGS, SETTINGS),
+    ]
+  } else if (isProject && named.length === 0) {
+    rows = [...settingRows, commandRow(RESET, `${PROJECT} ${RESET}`), commandRow(SETTINGS, SETTINGS)]
+  } else if (named.length === 1) {
+    const key = SETTING_KEYS.find(each => SETTING_FACTS[each].name === named[0])
+    const choices = key === undefined ? undefined : SETTING_FACTS[key].choices
+
+    if (key !== undefined && choices !== undefined) {
+      const current = valueText(key, settings[key])
+
+      rows = choices.map(choice => ({
+        text: choice,
+        description: `${SETTING_FACTS[key].name} ${choice}${choice === current ? ' · now' : ''}`,
+      }))
+    }
+  }
+
+  const typed = token.toLowerCase()
+
+  return rows.filter(row => row.text.startsWith(typed))
+}
 
 /** A command as the person types it. */
 function commandLine(args: string): string {
@@ -466,7 +577,7 @@ export function helpText(settings: Settings): string {
       SETTING_FACTS[key].meaning,
     ]),
   )
-  const commandRows = OTHER_COMMANDS.map(each => tableRow([`\`${commandLine(each.args)}\``, each.meaning]))
+  const commandRows = OTHER_COMMANDS.map(args => tableRow([`\`${commandLine(args)}\``, meaningOf(args)]))
 
   return [
     `Usage: \`/${COMMAND} [project] <setting> <value>\``,
@@ -481,6 +592,181 @@ export function helpText(settings: Settings): string {
     tableRow(['---', '---']),
     ...commandRows,
   ].join('\n')
+}
+
+/** The settings pane's id, as `$.ui.open` and its `ui.render` hook name it. */
+export const SETTINGS_PANE = 'compact-warning-settings'
+export const SETTINGS_PANE_TITLE = 'compact-warning settings'
+
+/** What `/compact-warning settings` says once it asked for the pane. */
+export function paneOpenedText(isPlaced: boolean, reason = ''): string {
+  return isPlaced
+    ? 'The settings pane is open. Escape closes it.'
+    : `The settings pane could not open: ${reason}. To change a setting with a command: /${COMMAND} ${HELP}`
+}
+
+/** One choice of the pane's Select for where a change goes. */
+export type ScopeOption = { value: Scope; label: string }
+
+/** Where a change from the pane can go: this machine, and this project when there is one. */
+export function scopeOptionsOf(hasProject: boolean): ScopeOption[] {
+  const machine: ScopeOption = { value: 'machine', label: 'this machine' }
+
+  return hasProject ? [machine, { value: 'project', label: 'this project' }] : [machine]
+}
+
+/** The label of the pane's Select for where a change goes. */
+export const SCOPE_LABEL = 'Changes go to'
+
+/** The label of the pane's Button that resets the chosen scope. */
+export function resetLabel(scope: Scope): string {
+  return scope === 'project' ? "Remove this project's settings" : 'Back to the defaults'
+}
+
+export const CLOSE_LABEL = 'Close'
+
+/** One setting as the pane draws it. */
+export type PaneRow = {
+  /** The word the person types, which also keys the field. */
+  name: string
+  /** The value the field shows, as typed. */
+  value: string
+  /** The values a Select offers; undefined for a field typed freely. */
+  choices: readonly string[] | undefined
+  /** The dim line beside the field: the default, whether the project sets it, what it is. */
+  note: string
+}
+
+/**
+ * The pane's rows, in the order of `SETTING_FACTS`. `shown` are the values the
+ * fields show for the chosen scope. `projectStored` is what this project sets
+ * itself, when the scope is the project; undefined for the machine.
+ */
+export function paneRowsOf(shown: Settings, projectStored: StoredSettings | undefined): PaneRow[] {
+  return SETTING_KEYS.map(key => {
+    const facts = SETTING_FACTS[key]
+    const isSetHere = projectStored?.[key] !== undefined
+    // Short, so that a note fits beside its field in an 80-column terminal.
+    const own = projectStored === undefined ? [] : [isSetHere ? 'set here' : 'not set here']
+    const note = [`default ${valueText(key, DEFAULT_SETTINGS[key])}`, ...own, facts.summary].join(' · ')
+
+    return { name: facts.name, value: valueText(key, shown[key]), choices: facts.choices, note }
+  })
+}
+
+/** The cells a field of the pane takes when its note stands beside it: the widest field, and a margin. */
+export const PANE_FIELD_COLUMNS = 22
+
+/** The cells between a field and the note beside it. */
+export const PANE_GAP_COLUMNS = 2
+
+/**
+ * True when every note fits on one line beside its field in a body of
+ * `bodyColumns`. Then each setting takes one row; else its note goes under
+ * its field.
+ */
+export function isNoteBeside(bodyColumns: number, rows: readonly PaneRow[]): boolean {
+  const longest = Math.max(...rows.map(row => row.note.length))
+
+  return bodyColumns >= PANE_FIELD_COLUMNS + PANE_GAP_COLUMNS + longest
+}
+
+/** The row of the pane that the reset Button and its outcome stand on. */
+export const PANE_BUTTONS_ROW = 'buttons'
+
+/** The key of a row of the pane: a setting's name, or `PANE_BUTTONS_ROW`. */
+export function paneRowKey(row: string): string {
+  return `row-${row}`
+}
+
+/** What `$.ui.scroll` is given to bring a row of the pane into view, whole. */
+export function scrollTargetOf(row: string): { in: string; to: { key: string } } {
+  return { in: SETTINGS_PANE, to: { key: paneRowKey(row) } }
+}
+
+/**
+ * Why a change from the pane is refused when the session has moved since the
+ * pane was drawn: the project it showed is not the session's any more.
+ * `hasProject` says whether the session has a project now.
+ */
+export function movedText(hasProject: boolean): string {
+  return hasProject
+    ? 'The session is in another folder now, so nothing changed.'
+    : 'This session has no project folder now, so nothing changed.'
+}
+
+/** What the pane says on a row whose change could not be saved. */
+export function notSavedText(reason: string): string {
+  return `Could not save the change: ${reason}`
+}
+
+/** What a field of the pane asks for, as the command's words: one parser for both. */
+export function paneArgs(scope: Scope, words: string): string {
+  return scope === 'project' ? `${PROJECT} ${words}` : words
+}
+
+/**
+ * The scope the pane draws: the one the person chose, but the machine when
+ * the session has no project. A change goes to what the pane drew
+ * (`drawnRequestOf`), not to a later reading.
+ */
+export function scopeIn(chosen: Scope, hasProject: boolean): Scope {
+  return chosen === 'project' && hasProject ? 'project' : 'machine'
+}
+
+/** Where the pane drew: its scope, and for the project scope, which project. */
+export function panePlaceOf(scope: Scope, project: string | undefined): PanePlace {
+  return scope === 'project' ? { scope, project: project ?? null } : { scope, project: null }
+}
+
+/** True when two places of the pane are the same: the same scope, and the same project. */
+export function isSamePlace(one: PanePlace, other: PanePlace): boolean {
+  return one.scope === other.scope && one.project === other.project
+}
+
+/** A request that the pane can apply: a change, or a refusal. */
+export type PaneRequest = Extract<Request, { kind: 'set' | 'reset' | 'refuse' }>
+
+/**
+ * What a change from the pane asks for, where the pane drew it. `drawn` is
+ * what the pane showed; `project` is the session's project now. A change for
+ * the project the pane showed is refused when the session is not in it any
+ * more: nothing is saved anywhere else. A change for the machine goes to the
+ * machine, wherever the session is.
+ */
+export function drawnRequestOf(drawn: PanePlace, project: string | undefined, words: string): PaneRequest {
+  if (hasMoved(drawn, project)) {
+    return { kind: 'refuse', why: movedText(project !== undefined) }
+  }
+
+  return paneRequestOf(drawn.scope, words)
+}
+
+/** True when the pane drew a project, and the session's project now is another, or none. */
+export function hasMoved(drawn: PanePlace, project: string | undefined): boolean {
+  return drawn.scope === 'project' && drawn.project !== (project ?? null)
+}
+
+/**
+ * Where the pane draws after a change it drew at `drawn`: there, unless the
+ * session has moved from the project it drew. Then it draws where the session
+ * is: that project, or the machine.
+ */
+export function nextPlaceOf(drawn: PanePlace, project: string | undefined): PanePlace {
+  return hasMoved(drawn, project) ? panePlaceOf(scopeIn('project', project !== undefined), project) : drawn
+}
+
+/**
+ * What the pane's words ask for, through the command's parser. The pane sends
+ * a setting and a value, or `reset`, so the parser answers a change or a
+ * refusal; any other answer is refused as not a change.
+ */
+export function paneRequestOf(scope: Scope, words: string): PaneRequest {
+  const request = requestOf(paneArgs(scope, words))
+
+  return request.kind === 'set' || request.kind === 'reset' || request.kind === 'refuse'
+    ? request
+    : { kind: 'refuse', why: `"${words}" is not a change to a setting.` }
 }
 
 /** Why a `project` command is refused in a session that has no project. */

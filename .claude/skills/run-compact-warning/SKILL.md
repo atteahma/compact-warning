@@ -58,7 +58,7 @@ End the session:
 |---|---|
 | `start [-- <claude arguments>]` | Starts the session in the background, in `$D/work`. |
 | `send <text>` | Types text into the prompt box. |
-| `key <name>` | Presses `enter`, `escape`, `tab`, `up`, `down`, `left`, `right`, `ctrl-c` or `ctrl-l`. |
+| `key <name>` | Presses `enter`, `escape`, `tab`, `shift-tab`, `backspace`, `up`, `down`, `left`, `right`, `ctrl-c`, `ctrl-l` or `ctrl-x` (then `key tab`: the keys between the prompt and a pane). |
 | `wait --for <regex> [--timeout 30] [--colors]` | Waits until the screen matches, then prints it. Exit code 1 on a timeout. |
 | `show [--colors]` | Prints the screen. |
 | `stop` | Ends the session. |
@@ -154,6 +154,60 @@ The log then has `compact-warning@inline: prompt.submit nested in compact-warnin
 
 The terminal draws its two markdown tables as boxed tables. To see how they wrap on a
 narrow terminal, start the session with `start --columns 80`.
+
+### See the typeahead
+
+Type without Enter, and read the screen: the rows draw dim above the prompt box.
+
+```bash
+.claude/skills/run-compact-warning/driver.py --dir "$D" send '/compact-warning s'
+.claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'second nudge'
+.claude/skills/run-compact-warning/driver.py --dir "$D" key down
+.claude/skills/run-compact-warning/driver.py --dir "$D" key tab
+.claude/skills/run-compact-warning/driver.py --dir "$D" show
+```
+
+Down puts a pointer on the first row, and Tab takes it: the prompt box then reads
+`/compact-warning stop `. Tab alone takes the first row too. `key ctrl-c` empties the box
+for the next try, such as `/compact-warning unattended o`.
+
+### Work the settings pane
+
+Open it. The driver's sessions run in Claude Code's fullscreen layout, where a pane docks
+beside the transcript from 110 columns: at the default 130 columns it docks on the right.
+Start with `--rows 24 --columns 80` to see it inline above the prompt, where it shows only
+6 body rows.
+
+```bash
+.claude/skills/run-compact-warning/driver.py --dir "$D" send '/compact-warning settings'
+.claude/skills/run-compact-warning/driver.py --dir "$D" key enter
+.claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'Changes go to'
+```
+
+The first Tab reaches the scope, the second `warn`, the third `stop`. Change `stop`, then
+read its row, where the outcome stands in place of the note:
+
+```bash
+.claude/skills/run-compact-warning/driver.py --dir "$D" key tab
+.claude/skills/run-compact-warning/driver.py --dir "$D" key tab
+.claude/skills/run-compact-warning/driver.py --dir "$D" key tab
+.claude/skills/run-compact-warning/driver.py --dir "$D" key backspace
+.claude/skills/run-compact-warning/driver.py --dir "$D" key backspace
+.claude/skills/run-compact-warning/driver.py --dir "$D" key backspace
+.claude/skills/run-compact-warning/driver.py --dir "$D" send '300k'
+.claude/skills/run-compact-warning/driver.py --dir "$D" key enter
+.claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'Set stop to 300k'
+```
+
+- **To switch the scope,** `key shift-tab` back to `Changes go to`, then `key down` and
+  `key enter`.
+- **To press a Button,** Tab to it, then `key enter`. With `--colors`, the focused one is
+  drawn `{bold,reverse}`. A reset's outcome stands on the line above the buttons.
+- **A refused field keeps what was typed,** with the cursor at its end: `send` the
+  correction, such as `'%'` after a refused `80`, then `key enter`.
+- **`key escape` closes the pane.** Then `/compact-warning` shows the change in its report.
+- **A pane is drawn beside the transcript,** so `show | cut -c73-` keeps only the docked
+  pane at 130 columns.
 
 ### Put the settings back
 

@@ -145,6 +145,40 @@ its default, and what it does. Under the table come the other commands. A word t
 `/compact-warning` does not know gets the same list, after a sentence that says what was
 wrong.
 
+As you type the words after `/compact-warning`, the typeahead offers the ones that fit, each
+setting with its value now. Press Tab to take the first row, or Down to pick another and
+then Tab:
+
+```text
+    stop         second nudge · now 88%
+    subagents    ask subagents too · now on
+    settings     change the settings in a pane
+❯ /compact-warning s
+```
+
+To change the settings with fields instead, run `/compact-warning settings`. A pane opens
+above the prompt. In Claude Code's fullscreen layout, from 110 columns, it opens beside the
+conversation instead:
+
+```text
+╭────────────────────────────────────────────────────────────────────────────✕─╮
+│ Changes go to: this machine ▾                                                │
+│ warn: 80%               default 80% · first nudge                            │
+│ stop: 300k  ⏎ submit    Set stop to 300k.                                    │
+│ reserve: 30k            default 30k · room for the hand-over                 │
+│ unattended: off ▾       default off · compact without asking                 │
+│ subagents: on ▾         default on · ask subagents too                       │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+- **Tab moves from field to field.** Type a value and press Enter, or pick on or off. The
+  setting's row then says what changed, or why a value was refused.
+- **Changes go to this machine, or to this project.** For the project, each row also says
+  whether the project sets the value itself. `/compact-warning project settings` opens the
+  pane with the project chosen.
+- **Below the settings are two buttons:** one puts the chosen settings back, one closes the
+  pane. Escape closes it too.
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `warn` | 80% | The first nudge: a percentage of the auto-compaction point, or a context size such as `250k`. |

@@ -48,6 +48,55 @@ export type Greeting = {
   until: number
 }
 
+/** Where the settings pane drew: its scope, and for the project scope, which project. */
+export type PanePlace = {
+  scope: Scope
+  /** The project's folder; null for the machine's scope. */
+  project: string | null
+}
+
+/** The result of the last change made in the settings pane. */
+export type PaneResult = {
+  /**
+   * Where the pane draws after the change. It shows the result only while it
+   * draws there: an outcome for a project is not shown for the machine.
+   */
+  place: PanePlace
+  /**
+   * The row that made the change, where the result shows: a setting's name, or
+   * `buttons` for a reset. Inline the pane shows few rows, and the surface keeps
+   * only the focused element in view, so the result stands on its row.
+   */
+  row: string
+  /** The sentence the command would print for it, or the parser's refusal. */
+  text: string
+  /** True when the change was refused, and nothing changed. */
+  isRefused: boolean
+  /**
+   * What the person typed into the field, when it was refused; null after a
+   * change that took, and for a pick. The field then keeps that text, so that
+   * the person corrects it, with the cursor where they left it.
+   */
+  typed: string | null
+  /**
+   * How many changes the pane has made since it opened, this one included. The
+   * fields are keyed by it: the terminal empties a field when it submits, and
+   * a field drawn under a new key shows its value again.
+   */
+  serial: number
+}
+
+/** Where a change to the settings goes: the machine's settings, or the project's. */
+export type Scope = 'machine' | 'project'
+
+/** What the settings pane keeps while it is open. */
+export type SettingsPane = {
+  /** Where the person chose a change to go; `scopeIn` gives where it goes. */
+  scope: Scope
+  /** The last change since the pane opened; null before the first. */
+  result: PaneResult | null
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'compact-warning': {
@@ -58,6 +107,7 @@ declare module 'claude-code' {
       greeting: Greeting | null
       /** By agent id. An entry goes when its subagent is compacted or ends its run. */
       subagents: Record<string, SubagentState>
+      settingsPane: SettingsPane
     }
   }
 }

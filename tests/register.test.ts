@@ -42,10 +42,28 @@ type World = {
   fills: string[]
   prompts: Array<{ text: string; context: readonly string[] }>
   compactions: Compaction[]
+  /** Why a pane stays undrawn; undefined when the surface places it. */
+  paneRefusal: string | undefined
+  /** The panes the mod asked to open, as it asked. */
+  opened: unknown[]
+  /** The ids of the panes the mod closed. */
+  closed: string[]
+  /** How often the mod read the session's project root: a reading of the settings. */
+  rootReads: number
+  /** True when a write to the mod's store fails. */
+  isSaveRefused: boolean
+  /** True when closing a pane fails. */
+  isCloseRefused: boolean
 }
 
 function world(on: On, start: Partial<World> = {}): World {
   const w: World = {
+    paneRefusal: undefined,
+    opened: [],
+    closed: [],
+    rootReads: 0,
+    isSaveRefused: false,
+    isCloseRefused: false,
     tokens: undefined,
     limit: LIMIT,
     draft: '',
@@ -67,10 +85,31 @@ function world(on: On, start: Partial<World> = {}): World {
     ...start,
   }
 
-  mock.store(on, { ...w.store, ...(w.settings === undefined ? {} : { settings: w.settings }) })
+  // The mod's store, kept here so that a write can fail.
+  const stored = new Map<string, unknown>(
+    Object.entries({ ...w.store, ...(w.settings === undefined ? {} : { settings: w.settings }) }),
+  )
+  on('store.get', (_, e) => ({ value: stored.get(e.key) }))
+  on('store.set', (_, e) => {
+    if (w.isSaveRefused) {
+      return { deny: 'the disk is full' } as never
+    }
+
+    stored.set(e.key, e.value)
+
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    stored.delete(e.key)
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: [...stored.keys()] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.version', () => ({ value: { version: w.version } }))
   on('session.root', () => {
+    w.rootReads += 1
+
     if (w.root === undefined) {
       throw new Error('the root is gone')
     }
@@ -151,6 +190,22 @@ function world(on: On, start: Partial<World> = {}): World {
     return { messages: e.messages ?? MESSAGES }
   })
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('ui.open', (_, e) => {
+    w.opened.push(e)
+
+    return {
+      value: w.paneRefusal === undefined ? { isPlaced: true } : { isPlaced: false, reason: w.paneRefusal },
+    }
+  })
+  on('ui.close', (_, e) => {
+    if (w.isCloseRefused) {
+      return { deny: 'the pane is held' } as never
+    }
+
+    w.closed.push(e.id)
+
+    return { value: undefined }
+  })
 
   return w
 }
@@ -577,8 +632,476 @@ test('help prints the help list with the values in force here, and no report', a
         '| reserve | 30k | 30k | room kept for the hand-over on a small window |',
       ].join('\n'),
     )
-    expect(help.text).toMatch(/\n\| `\/compact-warning help` \| this list \|$/)
+    expect(help.text).toMatch(/\n\| `\/compact-warning help` \| the help list \|$/)
     expect(help.text).not.toContain('Health:')
+  }
+})
+
+const SETTINGS_COMMAND = { ...STATUS_COMMAND, args: 'settings' } as const
+const SETTINGS_PANE = 'compact-warning-settings'
+
+/** Draws the settings pane, as a surface does. */
+const settingsPane = ($: Engine, surface: 'terminal' | 'desktop' = 'terminal', bodyColumns = 40, bodyRows = 20) =>
+  $.ui.mount({
+    plugin: 'compact-warning',
+    component: 'Pane',
+    requestId: SETTINGS_PANE,
+    surface,
+    props: {
+      title: 'compact-warning settings',
+      isFocused: true,
+      bodyColumns,
+      placement: 'dock',
+      scroll: { offset: 0, bodyRows },
+      view: {},
+    },
+  })
+
+type Pane = Awaited<ReturnType<typeof settingsPane>>
+
+/** The pane as a person reads it, one element to a line, in the order drawn. */
+async function readPane(ui: Pane): Promise<string[]> {
+  const drawn = await ui.findAll({})
+
+  return drawn.flatMap(element => {
+    switch (element.type) {
+      case 'Input':
+        return [`${String(element.props['label'])}: ${String(element.props['value'])} [${element.key ?? ''}]`]
+      case 'Select': {
+        const options = (element.props['options'] as Array<{ value: string }>).map(option => option.value)
+
+        return [`${String(element.props['label'])}: ${String(element.props['value'])} (${options.join('/')})`]
+      }
+      case 'Button':
+        return [`[ ${String(element.props['label'])} ]`]
+      case 'Text':
+        return [element.props['color'] === undefined ? element.text : `${element.text} (${String(element.props['color'])})`]
+      default:
+        return []
+    }
+  })
+}
+
+/** The pane's lines for the settings in force on this machine, with nothing changed. */
+const MACHINE_PANE = [
+  'Changes go to: machine (machine/project)',
+  'warn: 80% [warn-0]',
+  'default 80% · first nudge',
+  'stop: 88% [stop-0]',
+  'default 88% · second nudge',
+  'reserve: 30k [reserve-0]',
+  'default 30k · room for the hand-over',
+  'unattended: off (on/off)',
+  'default off · compact without asking',
+  'subagents: on (on/off)',
+  'default on · ask subagents too',
+  '[ Back to the defaults ]',
+  '[ Close ]',
+]
+
+test('settings opens the pane, and says so', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+
+  const opened = await $.command.run(SETTINGS_COMMAND)
+  expect(opened.text).toBe('The settings pane is open. Escape closes it.')
+  expect(w.opened).toEqual([
+    {
+      id: SETTINGS_PANE,
+      title: 'compact-warning settings',
+      focus: true,
+      closeOnEscape: true,
+      rows: 13,
+      columns: 64,
+    },
+  ])
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await settingsPane($, surface)
+    expect(await readPane(ui)).toEqual(MACHINE_PANE)
+    await ui.unmount()
+  }
+
+  // Where no surface places it, the command says why, and how to go on.
+  w.paneRefusal = 'no-surface: nothing is attached'
+  expect((await $.command.run(SETTINGS_COMMAND)).text).toBe(
+    'The settings pane could not open: no-surface: nothing is attached. To change a setting with a command: /compact-warning help',
+  )
+})
+
+test("a field changes the machine's setting through the command's parser, and the pane says what changed", async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run(SETTINGS_COMMAND)
+  const ui = await settingsPane($)
+
+  // The outcome stands on the row that made it, in place of its note.
+  await ui.input({ key: 'stop-0', text: '300k' })
+  expect((await readPane(ui)).slice(3, 7)).toEqual([
+    'stop: 300k [stop-1]',
+    'Set stop to 300k. (success)',
+    'reserve: 30k [reserve-1]',
+    'default 30k · room for the hand-over',
+  ])
+
+  // The next change takes the outcome to its own row.
+  await ui.select({ key: 'unattended', value: 'on' })
+  expect(await readPane(ui)).toEqual([
+    'Changes go to: machine (machine/project)',
+    'warn: 80% [warn-2]',
+    'default 80% · first nudge',
+    'stop: 300k [stop-2]',
+    'default 88% · second nudge',
+    'reserve: 30k [reserve-2]',
+    'default 30k · room for the hand-over',
+    'unattended: on (on/off)',
+    'Set unattended to on. (success)',
+    'subagents: on (on/off)',
+    'default on · ask subagents too',
+    '[ Back to the defaults ]',
+    '[ Close ]',
+  ])
+  await ui.unmount()
+
+  // The change holds for the session, as the command's would.
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain(
+    'Settings: warn 80%, stop 300k, reserve 30k, unattended on, subagents on\n',
+  )
+  expect(w.opened.length).toBe(1)
+})
+
+test('a wrong value shows the refusal, and changes nothing', async ($, on) => {
+  world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run(SETTINGS_COMMAND)
+  const ui = await settingsPane($)
+
+  await ui.input({ key: 'stop-0', text: '80' })
+  // The refusal stands on stop's row, and the field keeps what was typed, to be corrected.
+  expect(await readPane(ui)).toEqual(
+    MACHINE_PANE.map(line => line.replace('-0]', '-1]'))
+      .with(3, 'stop: 80 [stop-1]')
+      .with(4, 'Give stop a percentage such as 80%, or a token count such as 250k. (warning)'),
+  )
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain(
+    'Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on\n',
+  )
+
+  // Corrected, it takes, and the field shows the value in force, as written.
+  await ui.input({ key: 'stop-1', text: '80%' })
+  expect((await readPane(ui)).slice(3, 5)).toEqual(['stop: 80% [stop-2]', 'Set stop to 80%. (success)'])
+  await ui.input({ key: 'stop-2', text: '300000' })
+  expect((await readPane(ui)).slice(3, 5)).toEqual(['stop: 300k [stop-3]', 'Set stop to 300k. (success)'])
+  await ui.unmount()
+})
+
+const OTHER = '/work/other'
+
+test("a reset for the project the pane showed removes nothing once the session is in another folder", async ($, on) => {
+  const w = world(on, {
+    tokens: at(12),
+    store: { [`settings:${PROJECT}`]: { stop: tokens(300_000) }, [`settings:${OTHER}`]: { warn: percent(50) } },
+  })
+  await $.session.start(START)
+  await $.command.run({ ...STATUS_COMMAND, args: 'project settings' })
+  const ui = await settingsPane($)
+  expect((await readPane(ui)).slice(3, 5)).toEqual(['stop: 300k [stop-0]', 'default 88% · set here · second nudge'])
+
+  // The session moves; the pane still shows the first project.
+  w.root = OTHER
+  await ui.press({ key: 'reset' })
+
+  // Refused, and the pane now draws the other folder's settings, with the refusal.
+  expect(await readPane(ui)).toEqual([
+    'Changes go to: project (machine/project)',
+    'warn: 50% [warn-1]',
+    'default 80% · set here · first nudge',
+    'stop: 88% [stop-1]',
+    'default 88% · not set here · second nudge',
+    'reserve: 30k [reserve-1]',
+    'default 30k · not set here · room for the hand-over',
+    'unattended: off (on/off)',
+    'default off · not set here · compact without asking',
+    'subagents: on (on/off)',
+    'default on · not set here · ask subagents too',
+    'The session is in another folder now, so nothing changed. (warning)',
+    "[ Remove this project's settings ]",
+    '[ Close ]',
+  ])
+  await ui.unmount()
+
+  // Neither folder lost its settings.
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Set for this project: warn 50%\n')
+  w.root = PROJECT
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Set for this project: stop 300k\n')
+})
+
+test("a project's change from the pane is refused, not widened to the machine, once the project is gone", async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run({ ...STATUS_COMMAND, args: 'project settings' })
+  const ui = await settingsPane($)
+
+  // The root can no longer be read: the change the pane drew for the project is refused.
+  w.root = undefined
+  await ui.input({ key: 'warn-0', text: '70%' })
+  const shown = await readPane(ui)
+  expect(shown[0]).toBe('Changes go to: machine (machine)')
+  expect(shown.slice(1, 3)).toEqual([
+    'warn: 70% [warn-1]',
+    'This session has no project folder now, so nothing changed. (warning)',
+  ])
+  await ui.unmount()
+  // As the typed command would: nothing reached the machine's settings.
+  expect((await $.command.run({ ...STATUS_COMMAND, args: 'project warn 70%' })).text).toMatch(
+    /^This session has no project folder, so it has no settings of its own\.\n\n/,
+  )
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Settings: warn 80%, stop 88%,')
+})
+
+test('a change the pane drew for this machine goes to the machine, also once a project is there', async ($, on) => {
+  const w = world(on, { tokens: at(12), root: undefined })
+  await $.session.start(START)
+  await $.command.run({ ...STATUS_COMMAND, args: 'settings' })
+  const ui = await settingsPane($)
+  expect((await readPane(ui))[0]).toBe('Changes go to: machine (machine)')
+
+  // The root can be read again; the pane still shows this machine.
+  w.root = PROJECT
+  await ui.input({ key: 'stop-0', text: '300k' })
+  const shown = await readPane(ui)
+  expect(shown[0]).toBe('Changes go to: machine (machine/project)')
+  expect(shown.slice(3, 5)).toEqual(['stop: 300k [stop-1]', 'Set stop to 300k. (success)'])
+  await ui.unmount()
+
+  const report = (await $.command.run(STATUS_COMMAND)).text
+  expect(report).toContain('Settings: warn 80%, stop 300k,')
+  expect(report).not.toContain('Set for')
+})
+
+test('an outcome for the project does not show once the pane draws the machine', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run({ ...STATUS_COMMAND, args: 'project settings' })
+  const ui = await settingsPane($)
+  await ui.input({ key: 'stop-0', text: '250k' })
+  expect((await readPane(ui))[4]).toBe('Set stop to 250k for this project. (success)')
+
+  // The project goes; the command reads the settings afresh, and the pane draws again.
+  w.root = undefined
+  await $.command.run(STATUS_COMMAND)
+  await ui.redraw()
+  const shown = await readPane(ui)
+  expect(shown[0]).toBe('Changes go to: machine (machine)')
+  expect(shown.slice(3, 5)).toEqual(['stop: 88% [stop-0]', 'default 88% · second nudge'])
+  await ui.unmount()
+})
+
+test('a pane the surface does not place is closed again, and the command says so', async ($, on) => {
+  const w = world(on, { tokens: at(12), paneRefusal: 'no-surface: nothing is attached' })
+  await $.session.start(START)
+
+  expect((await $.command.run(SETTINGS_COMMAND)).text).toBe(
+    'The settings pane could not open: no-surface: nothing is attached. To change a setting with a command: /compact-warning help',
+  )
+  expect(w.closed).toEqual([SETTINGS_PANE])
+})
+
+test('a close that fails after an undrawn open leaves the mod healthy', async ($, on) => {
+  const w = world(on, { tokens: at(12), paneRefusal: 'no-surface: nothing is attached', isCloseRefused: true })
+  await $.session.start(START)
+
+  expect((await $.command.run(SETTINGS_COMMAND)).text).toBe(
+    'The settings pane could not open: no-surface: nothing is attached. To change a setting with a command: /compact-warning help',
+  )
+  expect(w.toasts).toEqual([])
+  expect((await $.command.run(STATUS_COMMAND)).text).toMatch(/^Health: working\n/)
+})
+
+test('a save that fails says so on its row, keeps the typed text, and shows as an error', async ($, on) => {
+  const w = world(on, { tokens: at(12), isSaveRefused: true })
+  await $.session.start(START)
+  await $.command.run(SETTINGS_COMMAND)
+  const ui = await settingsPane($)
+
+  await ui.input({ key: 'stop-0', text: '300k' })
+  expect((await readPane(ui)).slice(3, 5)).toEqual([
+    'stop: 300k [stop-1]',
+    'Could not save the change: compact-warning: $.store.set: the disk is full (warning)',
+  ])
+  await ui.unmount()
+  expect(last(w.statuses)).toBe('error in the settings pane: compact-warning: $.store.set: the disk is full')
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Settings: warn 80%, stop 88%,')
+})
+
+test("the typed command reads the project's root once before its save, and once for its report", async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+
+  const before = w.rootReads
+  await $.command.run({ ...STATUS_COMMAND, args: 'stop 300k' })
+  expect(w.rootReads - before).toBe(2)
+
+  // Without a project the refusal and its help list come from the one reading.
+  w.root = undefined
+  const refused = w.rootReads
+  await $.command.run({ ...STATUS_COMMAND, args: 'project stop 300k' })
+  expect(w.rootReads - refused).toBe(1)
+})
+
+test('a change on a pane drawn for this machine keeps it there, though the project was chosen and is back', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run({ ...STATUS_COMMAND, args: 'project settings' })
+  const ui = await settingsPane($)
+
+  // The project goes, and the pane draws this machine.
+  w.root = undefined
+  await $.command.run(STATUS_COMMAND)
+  await ui.redraw()
+  expect((await readPane(ui))[0]).toBe('Changes go to: machine (machine)')
+
+  // The project is back at the change: the change goes to the machine, which the pane still shows.
+  w.root = PROJECT
+  await ui.input({ key: 'stop-0', text: '300k' })
+  const shown = await readPane(ui)
+  expect(shown[0]).toBe('Changes go to: machine (machine/project)')
+  expect(shown.slice(3, 5)).toEqual(['stop: 300k [stop-1]', 'Set stop to 300k. (success)'])
+  await ui.unmount()
+})
+
+test("the pane's scope switches to this project, whose change holds here and is reset there", async ($, on) => {
+  world(on, { tokens: at(12), settings: { stop: tokens(300_000) } })
+  await $.session.start(START)
+  await $.command.run(SETTINGS_COMMAND)
+  const ui = await settingsPane($)
+
+  // A refused change for the machine; the switch then clears its outcome.
+  await ui.input({ key: 'stop-0', text: 'lots' })
+  await ui.select({ key: 'scope', value: 'project' })
+  const project = [
+    'Changes go to: project (machine/project)',
+    'warn: 80% [warn-0]',
+    'default 80% · not set here · first nudge',
+    'stop: 300k [stop-0]',
+    'default 88% · not set here · second nudge',
+    'reserve: 30k [reserve-0]',
+    'default 30k · not set here · room for the hand-over',
+    'unattended: off (on/off)',
+    'default off · not set here · compact without asking',
+    'subagents: on (on/off)',
+    'default on · not set here · ask subagents too',
+    "[ Remove this project's settings ]",
+    '[ Close ]',
+  ]
+  expect(await readPane(ui)).toEqual(project)
+
+  await ui.input({ key: 'stop-0', text: '250k' })
+  expect((await readPane(ui)).slice(3, 7)).toEqual([
+    'stop: 250k [stop-1]',
+    'Set stop to 250k for this project. (success)',
+    'reserve: 30k [reserve-1]',
+    'default 30k · not set here · room for the hand-over',
+  ])
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Set for this project: stop 250k\n')
+
+  // A reset's outcome stands just above the buttons, and stop's row shows its note again.
+  await ui.press({ key: 'reset' })
+  expect(await readPane(ui)).toEqual([
+    ...project.slice(0, 11).map(line => line.replace('-0]', '-2]')),
+    "Removed this project's settings. (success)",
+    ...project.slice(11),
+  ])
+  await ui.unmount()
+
+  // project settings opens it with the project chosen, and with no outcome.
+  await $.command.run({ ...STATUS_COMMAND, args: 'project settings' })
+  const again = await settingsPane($)
+  expect(await readPane(again)).toEqual(project)
+  await again.unmount()
+})
+
+test("reset puts the machine's settings back, and Close closes the pane", async ($, on) => {
+  const w = world(on, { tokens: at(12), settings: { stop: tokens(300_000), isUnattended: true } })
+  await $.session.start(START)
+  await $.command.run(SETTINGS_COMMAND)
+  const ui = await settingsPane($, 'desktop')
+
+  await ui.press({ key: 'reset' })
+  expect(await readPane(ui)).toEqual([
+    ...MACHINE_PANE.slice(0, 11).map(line => line.replace('-0]', '-1]')),
+    'Put the settings back to their defaults. (success)',
+    ...MACHINE_PANE.slice(11),
+  ])
+
+  await ui.press({ key: 'close' })
+  expect(w.closed).toEqual([SETTINGS_PANE])
+  await ui.unmount()
+})
+
+test('in a session without a project the pane offers only this machine', async ($, on) => {
+  world(on, { tokens: at(12), root: undefined })
+  await $.session.start(START)
+
+  const refused = await $.command.run({ ...STATUS_COMMAND, args: 'project settings' })
+  expect(refused.text).toMatch(/^This session has no project folder, so it has no settings of its own\.\n\nUsage: /)
+
+  await $.command.run(SETTINGS_COMMAND)
+  const ui = await settingsPane($)
+  expect((await readPane(ui))[0]).toBe('Changes go to: machine (machine)')
+  await ui.unmount()
+})
+
+test('a pane set to this project shows this machine once the session has no project', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run({ ...STATUS_COMMAND, args: 'project settings' })
+
+  // The root can no longer be read; the command reads the settings afresh.
+  w.root = undefined
+  await $.command.run(STATUS_COMMAND)
+  const ui = await settingsPane($)
+  expect((await readPane(ui))[0]).toBe('Changes go to: machine (machine)')
+  await ui.unmount()
+})
+
+test('a scroll the surface cannot do leaves the outcome on its row and the mod healthy', async ($, on) => {
+  // The kit has no implementation behind `$.ui.scroll`, as an older or another surface may not.
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run(SETTINGS_COMMAND)
+  const ui = await settingsPane($)
+
+  // The scroll waits for the redraw, then is tried.
+  const changed = ui.input({ key: 'stop-0', text: 'lots' })
+  await clock.advance(150)
+  await changed
+
+  expect((await readPane(ui))[4]).toBe(
+    'Give stop a percentage such as 80%, or a token count such as 250k. (warning)',
+  )
+  expect(w.toasts).toEqual([])
+  expect((await $.command.run(STATUS_COMMAND)).text).toMatch(/^Health: working\n/)
+  await ui.unmount()
+})
+
+test('where the notes fit, each stands beside its field, else under it', async ($, on) => {
+  world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run(SETTINGS_COMMAND)
+
+  // For the machine the longest note needs 60 columns with its field; the dock of 57 has too few.
+  for (const [bodyColumns, direction] of [
+    [24, 'column'],
+    [57, 'column'],
+    [60, 'row'],
+    [78, 'row'],
+  ] as const) {
+    const ui = await settingsPane($, 'terminal', bodyColumns)
+    const row = await ui.find({ type: 'Box', key: 'row-stop' })
+    expect([bodyColumns, row?.props['flexDirection']]).toEqual([bodyColumns, direction])
+    await ui.unmount()
   }
 })
 
@@ -679,6 +1202,17 @@ test('now never offers a proposal whose state is gone: after a rewind it asks Cl
   expect((await $.command.run(STATUS_COMMAND)).text).toContain(
     '\nProposal: none. For one now: /compact-warning now',
   )
+})
+
+test('after a rewind the status line of now does not offer the dropped proposal', async ($, on) => {
+  const w = world(on, { tokens: at(85), version: '2.1.337' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  expect(last(w.statuses)).toBe('context at 85% of auto-compact · /compact ready')
+
+  w.tokens = at(40)
+  await $.command.run(NOW_COMMAND)
+  expect(last(w.statuses)).toBe('')
 })
 
 test('now is refused with a value or for a project, and below the floor says that the mod is off', async ($, on) => {
@@ -905,6 +1439,76 @@ test("the mod's own prompt carries no note, though a nudge is due", async ($, on
     { text: 'Resume.', context: [] },
     { text: 'Lint.', context: [expect.stringContaining('Stop at the next breakpoint') as unknown as string] },
   ])
+})
+
+/** The box as the person left it: the draft, the cursor at its end, the token before it. */
+const typing = (text: string) => {
+  const start = text.search(/\S*$/)
+
+  return { text, cursor: text.length, token: text.slice(start), start }
+}
+type Typing = ReturnType<typeof typing>
+type Rows = { suggestions: ReadonlyArray<{ text: string; description?: string }> }
+
+/**
+ * Raises the typeahead event as the prompt box does. The kit raises it, but its
+ * types have no call for it on `$.prompt`.
+ */
+const autocomplete = ($: Engine, box: Typing): Promise<Rows> =>
+  ($.prompt as unknown as { autocomplete: (box: Typing) => Promise<Rows> }).autocomplete(box)
+
+/** A row another plugin adds for every token. */
+const OTHER_ROW = { text: '#123', description: 'an issue' }
+
+test('the typeahead adds rows for the words after the command, after the other plugins', async ($, on) => {
+  world(on, { tokens: at(12), store: { [`settings:${PROJECT}`]: { stop: percent(65) } } })
+  on('prompt.autocomplete', () => ({ suggestions: [OTHER_ROW] }))
+  await $.session.start(START)
+
+  expect((await autocomplete($, typing('/compact-warning s'))).suggestions).toEqual([
+    OTHER_ROW,
+    { text: 'stop ', description: 'second nudge · now 65%' },
+    { text: 'subagents ', description: 'ask subagents too · now on' },
+    { text: 'settings', description: 'change the settings in a pane' },
+  ])
+  expect((await autocomplete($, typing('/COMPACT-WARNING project unattended of'))).suggestions).toEqual([
+    OTHER_ROW,
+    { text: 'off', description: 'unattended off · now' },
+  ])
+  // A value typed freely gets no rows of the mod's.
+  expect((await autocomplete($, typing('/compact-warning stop 3'))).suggestions).toEqual([OTHER_ROW])
+})
+
+test('the typeahead does no work for a draft that is not the command', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  on('prompt.autocomplete', () => ({ suggestions: [OTHER_ROW] }))
+  // Nobody at the prompt: the start reads no settings, so none are kept yet.
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+
+  await autocomplete($, typing('fix the stop s'))
+  expect(w.rootReads).toBe(0)
+  // The command's own draft does read them.
+  await autocomplete($, typing('/compact-warning s'))
+  expect(w.rootReads).toBe(1)
+})
+
+test('the typeahead leaves every other draft alone, and so does a mod that is off', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  on('prompt.autocomplete', () => ({ suggestions: [OTHER_ROW] }))
+  await $.session.start(START)
+
+  expect((await autocomplete($, typing('fix the stop s'))).suggestions).toEqual([OTHER_ROW])
+  expect((await autocomplete($, typing('/compact s'))).suggestions).toEqual([OTHER_ROW])
+  expect((await autocomplete($, typing('please /compact-warning s'))).suggestions).toEqual([OTHER_ROW])
+  // The cursor in the command itself: the draft before the token is empty.
+  const inCommand = '/compact-warning stop'
+  expect((await autocomplete($, { text: inCommand, cursor: 5, token: '/comp', start: 0 })).suggestions).toEqual([
+    OTHER_ROW,
+  ])
+
+  w.version = '2.1.311'
+  await $.command.run(STATUS_COMMAND)
+  expect((await autocomplete($, typing('/compact-warning s'))).suggestions).toEqual([OTHER_ROW])
 })
 
 test('a prompt carries the nudge too, and a slash command none', async ($, on) => {

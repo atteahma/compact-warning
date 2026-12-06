@@ -4,6 +4,23 @@ Each release names the Claude Code versions it was checked on. Claude Code ships
 daily, so a release can stop working on a later version. The daily check in this repository
 shows when that happens.
 
+## 0.6.0
+
+Checked on Claude Code 2.1.337. The tests also pass on 2.1.325, the oldest version it runs
+on.
+
+- **A settings pane.** `/compact-warning settings` opens a pane with a row for each setting:
+  its field, its default and what it is. Changes go to this machine or to this project.
+  After a change, the setting's row says what changed or why a value was refused, also in
+  the few rows the pane has on a small terminal. A refused value stays in its field, to be
+  corrected. `project settings` opens it with the project chosen.
+- **The typeahead knows the command.** As you type the words after `/compact-warning`, it
+  offers the ones that fit: the settings with their values now, `now`, `help`, `reset`,
+  `project` and `settings`, and `on` and `off` for `unattended` and `subagents`. Tab takes
+  a row.
+- **The status line of `now` matches.** When `now` drops a proposal whose state is gone,
+  the status line no longer offers `/compact` for it.
+
 ## 0.5.0
 
 Checked on Claude Code 2.1.337. The tests also pass on 2.1.325, the oldest version it runs

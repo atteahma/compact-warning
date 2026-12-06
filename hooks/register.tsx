@@ -17,8 +17,9 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, PromptSubmitArgs, Register } from 'claude-code'
 
-import type { Gauge, Proposal } from '../types'
+import type { Gauge, PanePlace, PaneResult, Proposal, Scope } from '../types'
 import {
+  CLOSE_LABEL,
   COMMAND,
   INSTRUCTIONS_DESCRIPTION,
   MAX_SUBAGENT_ASKS,
@@ -26,9 +27,16 @@ import {
   MIN_VERSION,
   NOW_CONSENT,
   NO_PROJECT,
+  PANE_BUTTONS_ROW,
+  PANE_FIELD_COLUMNS,
+  PANE_GAP_COLUMNS,
   PRECOMPUTE_SKIP,
+  RESET,
   RESUME_PROMPT,
+  SCOPE_LABEL,
   SETTINGS_KEY,
+  SETTINGS_PANE,
+  SETTINGS_PANE_TITLE,
   STALE_NOTE,
   STALE_TOKENS,
   SUBAGENTS_OFF,
@@ -54,6 +62,9 @@ import {
   installOf,
   instructionsFor,
   isAutoUpdated,
+  isCommandDraft,
+  isSamePlace,
+  isNoteBeside,
   isGone,
   isNoticeDue,
   isOlder,
@@ -61,19 +72,30 @@ import {
   isStronger,
   levelOf,
   notAskedText,
+  notSavedText,
   nowNeedsText,
   nowText,
   nudgeText,
   offGreeting,
   offReport,
   offeredText,
+  drawnRequestOf,
+  nextPlaceOf,
+  paneRowKey,
+  paneOpenedText,
+  paneRowsOf,
+  panePlaceOf,
   projectOf,
   readyHint,
   readyText,
   refusalOf,
   reportText,
   requestOf,
+  resetLabel,
   runningOf,
+  scopeIn,
+  scrollTargetOf,
+  scopeOptionsOf,
   settingsOf,
   statusText,
   stoppedOf,
@@ -82,12 +104,13 @@ import {
   subagentLimitOf,
   subagentNudgeText,
   subagentThresholdOf,
+  suggestionsFor,
   takesConsent,
   taskOf,
   thresholdsOf,
   toastText,
 } from './logic'
-import type { GreetingText, Layer, Settings, StoredSettings, Task, Updates } from './logic'
+import type { GreetingText, Layer, PaneRequest, Settings, StoredSettings, Task, Updates } from './logic'
 
 type Engine = EngineInterface
 
@@ -114,6 +137,10 @@ const gauge = atom({ plugin: 'compact-warning', key: 'gauge' } as const, null)
 const isRowHidden = atom({ plugin: 'compact-warning', key: 'isRowHidden' } as const, false)
 const greeting = atom({ plugin: 'compact-warning', key: 'greeting' } as const, null)
 const subagents = atom({ plugin: 'compact-warning', key: 'subagents' } as const, {})
+const settingsPane = atom({ plugin: 'compact-warning', key: 'settingsPane' } as const, {
+  scope: 'machine',
+  result: null,
+})
 
 /** How long the auto-compaction point is trusted before it is read again. */
 const LIMIT_TTL_MS = 5 * 60 * 1000
@@ -124,6 +151,18 @@ const SENSE_STALE_MS = 30 * 1000
  * again: a change made in one session reaches the others within this time.
  */
 const SETTINGS_TTL_MS = 10 * 1000
+/**
+ * The body rows the settings pane asks for inline: its tallest tree, with each
+ * note under its field (the scope, two rows a setting, the buttons, and an
+ * outcome). The frame fits a shorter tree, as seen on 2.1.337. The layout
+ * spares at most about a third of the terminal less the frame: 6 body rows at
+ * 24 terminal rows, 11 at 40, about 15 at 50.
+ */
+const PANE_ROWS = 13
+/** The body columns the settings pane asks for when docked. */
+const PANE_COLUMNS = 64
+/** The wait for the pane's redraw before its outcome's row is scrolled into view. */
+const REVEAL_AFTER_MS = 150
 /** The wait between the end of a turn and an unattended compaction. */
 const UNATTENDED_DELAY_MS = 500
 const LONG_TOAST_MS = 10 * 1000
@@ -213,21 +252,24 @@ async function guarded<T>(
     return await job()
   } catch (error) {
     // An abandoned dispatch (the person interrupted) is no fault of the mod.
-    if (signal?.aborted === true) {
-      return undefined
+    if (signal?.aborted !== true) {
+      reportFailure($, where, error)
     }
-
-    const line = `${where}: ${messageOf(error)}`.slice(0, ERROR_LENGTH)
-
-    if (line !== lastError) {
-      lastError = line
-      $.ui.toast(errorToast(line), { timeoutMs: LONG_TOAST_MS })
-    }
-
-    $.ui.status(`error in ${line}`)
 
     return undefined
   }
+}
+
+/** Shows a failure of the mod's own work: in the status line, and once in a toast. */
+function reportFailure($: Engine, where: string, error: unknown): void {
+  const line = `${where}: ${messageOf(error)}`.slice(0, ERROR_LENGTH)
+
+  if (line !== lastError) {
+    lastError = line
+    $.ui.toast(errorToast(line), { timeoutMs: LONG_TOAST_MS })
+  }
+
+  $.ui.status(`error in ${line}`)
 }
 
 /** A value from the store; undefined when it cannot be read. */
@@ -289,6 +331,17 @@ async function settingsHere($: Engine): Promise<SettingsHere> {
   settingsCache = { settings, project, layers, at: now }
 
   return settingsCache
+}
+
+/**
+ * The settings read afresh, for a change: the session may have moved to
+ * another folder since the last reading, and a change must go where the
+ * session is now.
+ */
+async function settingsAfresh($: Engine): Promise<SettingsHere> {
+  settingsCache = undefined
+
+  return settingsHere($)
 }
 
 /** The settings in force in this session. */
@@ -672,9 +725,10 @@ async function offer($: Engine, instructions: string): Promise<boolean> {
  */
 async function compactNow($: Engine): Promise<string> {
   const reading = await measure($)
-  await show($, reading)
   // A proposal whose state is gone is never offered: Claude is asked afresh.
+  // It goes before the status line is drawn, so that the line does not offer it.
   const stored = await proposalFor($, reading)
+  await show($, reading)
 
   if (stored !== null && ageOf(stored, reading) < STALE_TOKENS) {
     const isFilled = await offer($, stored.instructions)
@@ -776,6 +830,121 @@ async function report($: Engine): Promise<string> {
     updates: await updatesNow($),
     lastError,
   })
+}
+
+/** What a change says: the sentence, and whether it was refused. */
+type Outcome = Pick<PaneResult, 'text' | 'isRefused'>
+
+/**
+ * Saves a change, for every session on this machine or for the project's
+ * folder, and answers what it says. `here` must be read afresh for this
+ * change, and `request` built from it: the command reads once as it starts,
+ * the pane reads anew. So the save and its sentence hold for where the
+ * session is now. A refusal, or a change for a project in a session that has
+ * none, saves nothing. The command and the settings pane both change the
+ * settings here. A save that fails rejects.
+ */
+async function applyChange($: Engine, here: SettingsHere, request: PaneRequest): Promise<Outcome> {
+  const { project, layers } = here
+
+  if (request.kind === 'refuse') {
+    return { text: request.why, isRefused: true }
+  }
+
+  const key =
+    request.scope === 'machine' ? SETTINGS_KEY : project === undefined ? undefined : folderKey(project)
+
+  if (key === undefined) {
+    return { text: NO_PROJECT, isRefused: true }
+  }
+
+  await saveSettings($, key, request.kind === 'set' ? request.change : undefined)
+
+  return { text: changedText(request, project, layers), isRefused: false }
+}
+
+/**
+ * Opens the settings pane, with `scope` chosen and no result yet, and answers
+ * what the command says about it. A pane the surface does not place is closed
+ * again: an open one would be drawn later, by a surface that attaches.
+ */
+async function openSettings($: Engine, scope: Scope): Promise<string> {
+  await update($, settingsPane, () => ({ scope, result: null }))
+  const opened = await $.ui.open({
+    id: SETTINGS_PANE,
+    title: SETTINGS_PANE_TITLE,
+    focus: true,
+    closeOnEscape: true,
+    rows: PANE_ROWS,
+    columns: PANE_COLUMNS,
+  })
+
+  if (opened.isPlaced) {
+    return paneOpenedText(true)
+  }
+
+  // Nothing is drawn, so nothing is left open; a close that fails changes nothing for the person.
+  await $.ui.close({ id: SETTINGS_PANE }).catch(() => undefined)
+
+  return paneOpenedText(false, opened.reason)
+}
+
+/**
+ * Applies what a row of the pane asks for, where the pane drew it: `drawn` is
+ * the scope and project that render showed. The words go through the
+ * command's parser and `applyChange`, and the row shows what the command
+ * would print. A change for a project the session is no longer in is refused.
+ * A refusal, or a save that fails, changes nothing, and the field keeps
+ * `typed`, what the person typed. `row` is the setting's name, or
+ * `PANE_BUTTONS_ROW`.
+ */
+async function changeFromPane(
+  $: Engine,
+  drawn: PanePlace,
+  row: string,
+  words: string,
+  typed: string | null,
+): Promise<void> {
+  const here = await settingsAfresh($)
+  const request = drawnRequestOf(drawn, here.project, words)
+  let outcome: Outcome
+
+  try {
+    outcome = await applyChange($, here, request)
+  } catch (error) {
+    reportFailure($, 'the settings pane', error)
+    outcome = { text: notSavedText(messageOf(error)), isRefused: true }
+  }
+
+  // The person acted on what the pane showed, so its scope is now the one they chose.
+  await update($, settingsPane, now => ({
+    scope: drawn.scope,
+    result: {
+      ...outcome,
+      place: nextPlaceOf(drawn, here.project),
+      row,
+      typed: outcome.isRefused ? typed : null,
+      serial: (now.result?.serial ?? 0) + 1,
+    },
+  }))
+  await revealRow($, row)
+}
+
+/**
+ * Scrolls the pane, if it must, so that the row with the outcome shows whole:
+ * an outcome beside a field can wrap to a second line, under the field. A
+ * safety net only. `nearest` moves the least, so the focused field stays in
+ * view. A scroll asked before the pane is drawn again scrolls the old tree,
+ * so it waits a moment first. The pane works without it: a refusal, or a
+ * Claude Code without the call, changes nothing.
+ */
+async function revealRow($: Engine, row: string): Promise<void> {
+  try {
+    await $.clock.sleep(REVEAL_AFTER_MS)
+    await $.ui.scroll(scrollTargetOf(row))
+  } catch {
+    // The outcome still stands on the row that has the keyboard.
+  }
 }
 
 export const register: Register = on => {
@@ -932,6 +1101,26 @@ export const register: Register = on => {
       : next({ ...e, context: [...(e.context ?? []), ...notes] })
   })
 
+  // Rows in the typeahead for the words after /compact-warning. The event comes
+  // with every keystroke of every prompt, so any other draft is passed on at
+  // once. A failure keeps what the other plugins gave: typing never breaks.
+  on('prompt.autocomplete', async ($, e, next) => {
+    const before = e.text.slice(0, e.start)
+
+    if (isOff || !isCommandDraft(before)) {
+      return next(e)
+    }
+
+    const given = await next(e)
+    const mine = await guarded($, 'the typeahead', async () =>
+      suggestionsFor(before, e.token, await settingsNow($)),
+    )
+
+    return mine === undefined || mine.length === 0
+      ? given
+      : { suggestions: [...given.suggestions, ...mine] }
+  })
+
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
 
@@ -1023,9 +1212,8 @@ export const register: Register = on => {
   })
 
   // The report, which is also the health check on demand; `now`, a hand-over
-  // at once; the help list; or a change to a setting. A change is saved for
-  // every session on this machine, or for the project's folder, and answers
-  // with the report. A refusal answers with the help list.
+  // at once; the help list; the settings pane; or a change to a setting. A
+  // change answers with the report, a refusal with the help list.
   on('command.run', { command: COMMAND }, async ($, e) => {
     const text = await guarded($, 'the command', async () => {
       // After a /cd the session is in another project: read its settings afresh.
@@ -1037,38 +1225,36 @@ export const register: Register = on => {
       }
 
       const request = requestOf(e.args)
-      const { settings, project, layers } = await settingsHere($)
+      // The one reading before any save, read afresh above: the decision and the help list use it.
+      const here = await settingsHere($)
+      const { settings, project } = here
 
-      if (request.kind === 'help') {
-        return helpText(settings)
+      switch (request.kind) {
+        case 'help':
+          return helpText(settings)
+        case 'refuse':
+          return `${request.why}\n\n${helpText(settings)}`
+        case 'report':
+          return report($)
+        case 'now':
+          return compactNow($)
+        case 'settings':
+          return request.scope === 'project' && project === undefined
+            ? `${NO_PROJECT}\n\n${helpText(settings)}`
+            : openSettings($, request.scope)
+        case 'set':
+        case 'reset': {
+          const outcome = await applyChange($, here, request)
+
+          return outcome.isRefused
+            ? `${outcome.text}\n\n${helpText(settings)}`
+            : `${outcome.text}\n\n${await report($)}`
+        }
+        default:
+          request satisfies never
+
+          return report($)
       }
-
-      if (request.kind === 'refuse') {
-        return `${request.why}\n\n${helpText(settings)}`
-      }
-
-      if (request.kind === 'report') {
-        return report($)
-      }
-
-      if (request.kind === 'now') {
-        return compactNow($)
-      }
-
-      const key =
-        request.scope === 'machine'
-          ? SETTINGS_KEY
-          : project === undefined
-            ? undefined
-            : folderKey(project)
-
-      if (key === undefined) {
-        return `${NO_PROJECT}\n\n${helpText(settings)}`
-      }
-
-      await saveSettings($, key, request.kind === 'set' ? request.change : undefined)
-
-      return `${changedText(request, project, layers)}\n\n${await report($)}`
     })
 
     return { text: text ?? `Health: needs attention, error in ${lastError ?? 'the command'}` }
@@ -1133,5 +1319,84 @@ export const register: Register = on => {
         </Box>
       </Box>
     )
+  })
+
+  // The settings pane: where a change goes, then a row for each setting with
+  // its default and what it is, then the buttons. Inline the surface shows few
+  // rows and keeps only the focused element in view, so the outcome of a
+  // change stands on the row that made it, in place of its note. Where the
+  // notes fit beside their fields, each setting takes one row; else its note
+  // goes under its field. A failure draws one line that names it.
+  on('ui.render', { component: 'Pane', requestId: SETTINGS_PANE }, async ($, e) => {
+    const { Box, Button, Input, Select, Text } = $.ui.resolve(e)
+    const drawn = await guarded($, 'the settings pane', async () => {
+      const held = await read($, settingsPane)
+      const { settings, project, layers } = await settingsHere($)
+      const scope = scopeIn(held.scope, project !== undefined)
+      const machine = settingsOf(await storedAt($, SETTINGS_KEY))
+      const own = layers.find(layer => layer.folder === project)?.stored ?? {}
+      const rows = scope === 'project' ? paneRowsOf(settings, own) : paneRowsOf(machine, undefined)
+      const isBeside = isNoteBeside(e.props.bodyColumns, rows)
+      // What this render shows. Its handlers carry it: a change goes there, or is refused.
+      const place = panePlaceOf(scope, project)
+      // A result shows only where it was made: not for the machine after a project's change.
+      const result = held.result !== null && isSamePlace(held.result.place, place) ? held.result : null
+      const change = (row: string, words: string, typed: string | null) =>
+        guarded($, 'the settings pane', () => changeFromPane($, place, row, words, typed))
+      // A new scope clears the result: it was a change to the other one.
+      const choose = (picked: string) => {
+        const chosen: Scope = picked === 'project' ? 'project' : 'machine'
+
+        return update($, settingsPane, () => ({ scope: chosen, result: null }))
+      }
+      const resultOn = (row: string) => (result !== null && result.row === row ? result : undefined)
+      const outcomeOn = (row: string) => {
+        const shown = resultOn(row)
+
+        return shown === undefined ? undefined : (
+          <Text color={shown.isRefused ? 'warning' : 'success'}>{shown.text}</Text>
+        )
+      }
+
+      return (
+        <Box flexDirection="column">
+          <Select key="scope" label={SCOPE_LABEL} options={scopeOptionsOf(project !== undefined)} value={scope} onSelect={choose} />
+          {rows.map(row => (
+            <Box key={paneRowKey(row.name)} flexDirection={isBeside ? 'row' : 'column'} columnGap={PANE_GAP_COLUMNS}>
+              <Box width={isBeside ? PANE_FIELD_COLUMNS : undefined} flexShrink={0}>
+                {row.choices === undefined ? (
+                  // A refused field keeps what the person typed, to be corrected.
+                  <Input
+                    key={`${row.name}-${result?.serial ?? 0}`}
+                    label={row.name}
+                    value={resultOn(row.name)?.typed ?? row.value}
+                    onSubmit={value => change(row.name, `${row.name} ${value}`, value)}
+                  />
+                ) : (
+                  <Select
+                    key={row.name}
+                    label={row.name}
+                    options={row.choices.map(choice => ({ value: choice }))}
+                    value={row.value}
+                    onSelect={value => change(row.name, `${row.name} ${value}`, null)}
+                  />
+                )}
+              </Box>
+              {outcomeOn(row.name) ?? <Text dimColor>{row.note}</Text>}
+            </Box>
+          ))}
+          {/* A reset's outcome stands just above the buttons: the surface keeps the focused Button in view, so a line above it shows. */}
+          <Box key={paneRowKey(PANE_BUTTONS_ROW)} flexDirection="column">
+            {outcomeOn(PANE_BUTTONS_ROW)}
+            <Box flexWrap="wrap" columnGap={1}>
+              <Button key="reset" label={resetLabel(scope)} onPress={() => change(PANE_BUTTONS_ROW, RESET, null)} />
+              <Button key="close" label={CLOSE_LABEL} role="dismiss" onPress={() => $.ui.close({ id: SETTINGS_PANE })} />
+            </Box>
+          </Box>
+        </Box>
+      )
+    })
+
+    return drawn ?? <Text color="warning">{errorToast(lastError ?? 'the settings pane')}</Text>
   })
 }
