@@ -292,7 +292,7 @@ adds rows to the typeahead. `suggestionsFor` in `hooks/logic.ts` decides which:
 - **The test kit raises the event, but its types have no call for it** on `$.prompt`. The
   tests reach it through a cast, which the test file says.
 - **No version gate.** The types of 2.1.325 take the hook, and its engine has the event and
-  its checks. Only 2.1.337 was seen drawing the rows.
+  its checks. Only 2.1.337 and 2.1.354 were seen drawing the rows.
 
 ### The settings pane
 
@@ -373,11 +373,12 @@ fields. `project settings` opens it with this project chosen.
 - **Labels are bare words.** The surface writes a field's label followed by `: `.
 - **The scope `Select` takes no `autoFocus`.** Focused, it draws its choices open, two rows
   more. The first Tab reaches it.
-- **Keys, seen on 2.1.337.** Tab and Shift+Tab walk the fields. On a `Select`, Down and Enter
-  pick. In an `Input`, Enter submits. On a Button, Enter presses it. Escape closes the pane
-  (`closeOnEscape`).
+- **Keys, seen on 2.1.337 and 2.1.354.** Tab and Shift+Tab walk the fields. On a `Select`,
+  Down and Enter pick. In an `Input`, Enter submits. On a Button, Enter presses it. Escape
+  closes the pane (`closeOnEscape`).
 - **No version gate.** The types of 2.1.325 take `$.ui.open`, the `Pane` hook and the
-  elements, and its engine has `ui.open`. Only 2.1.337 was seen drawing the pane.
+  elements, and its engine has `ui.open`. Only 2.1.337 and 2.1.354 were seen drawing the
+  pane.
 
 ## The files
 

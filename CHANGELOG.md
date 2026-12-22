@@ -6,8 +6,8 @@ shows when that happens.
 
 ## 0.6.0
 
-Checked on Claude Code 2.1.337. The tests also pass on 2.1.325, the oldest version it runs
-on.
+Checked on Claude Code 2.1.337 and 2.1.354. The tests also pass on 2.1.325, the oldest
+version it runs on.
 
 - **A settings pane.** `/compact-warning settings` opens a pane with a row for each setting:
   its field, its default and what it is. Changes go to this machine or to this project.
