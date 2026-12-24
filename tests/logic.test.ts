@@ -14,6 +14,7 @@ import {
   NOW_CONSENT,
   NOTES_ARE_SPENT,
   NO_PROJECT,
+  RESUME_PROMPT,
   STALE_NOTE,
   SUBAGENTS_MIN_VERSION,
   SUBAGENT_ROOM,
@@ -123,11 +124,12 @@ test('the settings default to 80% and 88%, a reserve of 30 000 tokens, attended'
     warn: percent(80),
     stop: percent(88),
     reserveTokens: 30_000,
+    isContinuing: true,
     isUnattended: false,
     isForSubagents: true,
   })
   expect(settingsText(DEFAULT_SETTINGS)).toBe(
-    'warn 80%, stop 88%, reserve 30k, unattended off, subagents on',
+    'warn 80%, stop 88%, reserve 30k, continue on, unattended off, subagents on',
   )
 })
 
@@ -136,6 +138,7 @@ test('the store keeps only what the person changed, and a broken value is left o
     warn: percent(80),
     stop: tokens(300_000),
     reserveTokens: 30_000,
+    isContinuing: true,
     isUnattended: true,
     isForSubagents: true,
   })
@@ -144,6 +147,7 @@ test('the store keeps only what the person changed, and a broken value is left o
       warn: percent(250),
       stop: { unit: 'tokens', value: 0 },
       reserveTokens: -5,
+      isContinuing: 'on',
       isUnattended: 'yes',
       isForSubagents: 0,
       other: 1,
@@ -257,6 +261,7 @@ test('the pane shows each setting with its value, its default and what it is', (
     { name: 'warn', value: '80%', choices: undefined, note: 'default 80% · first nudge' },
     { name: 'stop', value: '65%', choices: undefined, note: 'default 88% · second nudge' },
     { name: 'reserve', value: '30k', choices: undefined, note: 'default 30k · room for the hand-over' },
+    { name: 'continue', value: 'on', choices: ['on', 'off'], note: 'default on · go on after /compact' },
     { name: 'unattended', value: 'on', choices: ['on', 'off'], note: 'default off · compact without asking' },
     { name: 'subagents', value: 'on', choices: ['on', 'off'], note: 'default on · ask subagents too' },
   ])
@@ -265,6 +270,7 @@ test('the pane shows each setting with its value, its default and what it is', (
     'default 80% · not set here · first nudge',
     'default 88% · set here · second nudge',
     'default 30k · not set here · room for the hand-over',
+    'default on · not set here · go on after /compact',
     'default off · not set here · compact without asking',
     'default on · not set here · ask subagents too',
   ])
@@ -324,6 +330,7 @@ test('the help list shows each setting with its value now and its default, and t
       '| warn | 80% | 80% | first nudge: a percentage of the limit, or a token count |',
       '| stop | 88% | 88% | second nudge, in the same two forms |',
       '| reserve | 30k | 30k | room kept for the hand-over on a small window |',
+      '| continue | on | on | on: Claude goes on after the /compact of a nudge |',
       '| unattended | off | off | on: compact without asking |',
       '| subagents | on | on | off: leave subagents alone |',
       '',
@@ -345,6 +352,7 @@ test('the help list shows each setting with its value now and its default, and t
     '| warn | 250k | 80% | first nudge: a percentage of the limit, or a token count |',
     '| stop | 65% | 88% | second nudge, in the same two forms |',
     '| reserve | 0 | 30k | room kept for the hand-over on a small window |',
+    '| continue | on | on | on: Claude goes on after the /compact of a nudge |',
     '| unattended | on | off | on: compact without asking |',
     '| subagents | off | on | off: leave subagents alone |',
     '',
@@ -451,6 +459,8 @@ test('every row the typeahead offers, in every place, makes a command the parser
   const first = commandsAfter('')
   const afterProject = commandsAfter('project ')
   expect(first.sort()).toEqual([
+    'continue off',
+    'continue on',
     'help',
     'now',
     'project',
@@ -465,6 +475,8 @@ test('every row the typeahead offers, in every place, makes a command the parser
     'warn 80%',
   ])
   expect(afterProject.sort()).toEqual([
+    'project continue off',
+    'project continue on',
     'project reserve 30k',
     'project reset',
     'project settings',
@@ -688,6 +700,7 @@ test('the nearest folder wins, setting by setting, over the machine and the defa
     warn: percent(80),
     stop: tokens(300_000),
     reserveTokens: 0,
+    isContinuing: true,
     isUnattended: true,
     isForSubagents: true,
   })
@@ -1117,7 +1130,7 @@ test('the report is one fact to a line', () => {
       'Health: working',
       'Context: 116k of 967k tokens, 12% of auto-compact',
       'Nudges: at 774k and 851k tokens, none sent yet',
-      'Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on',
+      'Settings: warn 80%, stop 88%, reserve 30k, continue on, unattended off, subagents on',
       'Settings and commands: /compact-warning help',
       'Claude Code: 2.1.326',
       'Proposal: none',
@@ -1133,7 +1146,7 @@ test('the report is one fact to a line', () => {
   })
 
   expect(waiting).toContain('Nudges: at 774k and 851k tokens, second sent')
-  expect(waiting).toContain('Settings: warn 80%, stop 860k, reserve 30k, unattended on, subagents on\n')
+  expect(waiting).toContain('Settings: warn 80%, stop 860k, reserve 30k, continue on, unattended on, subagents on\n')
   expect(waiting).toContain('Proposal: ready for /compact, saved 20k tokens ago\nKeep the plan.')
 
   expect(reportText({ ...REPORT, gauge: null })).toContain(
@@ -1177,7 +1190,7 @@ test('the report names each folder that sets something, outermost first', () => 
   const settings = settingsOf(undefined, layers)
 
   expect(reportText({ ...REPORT, settings, layers }).split('\n').slice(3, 7)).toEqual([
-    'Settings: warn 80%, stop 300k, reserve 30k, unattended on, subagents on',
+    'Settings: warn 80%, stop 300k, reserve 30k, continue on, unattended on, subagents on',
     'Set for /work: unattended on',
     'Set for this project: stop 300k, unattended on',
     'Settings and commands: /compact-warning help',
@@ -1431,6 +1444,13 @@ test('with nobody at the prompt the model is asked to store and to work on', () 
   expect(aloneStoredText(null, [], true)).toMatch(/If the user is there, tell them to run \/compact: it uses them too\.$/)
   expect(aloneStoredText(null, ['monitor (id m1)'], false)).toMatch(
     /^Stored\. Still running, as far as the mod can tell: monitor \(id m1\)\. .* Keep working: when Claude Code compacts this conversation, the summary follows these instructions\.$/,
+  )
+})
+
+test('the prompt to go on says who sends it, and approves nothing', () => {
+  // After a bare "continue" a session took it for the person's consent.
+  expect(RESUME_PROMPT).toBe(
+    "[compact-warning] The conversation was compacted, and its summary follows your own instructions. If you wrote the state down, read it first. Then go on with the work you were doing. This message comes from the compact-warning mod, not from the user: it answers no question and approves nothing. What waits for the user's word still waits. If nothing else is left to do, say in one line what you wait for.",
   )
 })
 

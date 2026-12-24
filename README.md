@@ -40,6 +40,7 @@ auto-compaction fires, 967k on a 1M window.
 | It reaches 88% | The mod tells Claude to stop at the next breakpoint. |
 | At the breakpoint | Claude writes its state where your project keeps it. Then it proposes a compaction: instructions that say what the summary must keep and what it can drop. |
 | The turn ends | `/compact <instructions>` is in your prompt box. Press Enter. |
+| The compaction is done | The mod tells Claude to go on with its work. |
 | Claude Code compacts by itself first | That compaction uses the same instructions. |
 
 A good breakpoint: verified work is committed, no command is half-run, and no subagent or
@@ -83,6 +84,29 @@ ends, `/compact <instructions>` is in your prompt box. Press Enter.
   goes on.
 - **Asking Claude needs Claude Code 2.1.333 or later.** On an older one, `now` uses only a
   fresh proposal, and says why it cannot ask.
+
+### After the compaction
+
+A nudge stops Claude in the middle of its work. So once you have confirmed the `/compact`
+line, the mod tells Claude to go on: you need not type "continue".
+
+- **It approves nothing in your name.** The message says that it comes from the mod. What
+  Claude had left for your decision still waits for you.
+- **Your own words come first.** If you have queued a message, or begun to type one, the mod
+  sends nothing.
+- **Only after a nudge.** A compaction that you asked for yourself ends there.
+- **To turn it off,** run `/compact-warning continue off`.
+
+### When you step away
+
+```text
+/compact-warning unattended on
+```
+
+From then on nobody has to press Enter. When the turn with a proposal ends, the mod compacts
+by itself and tells Claude to go on. A proposal that already waits is used at once. For one
+project only, run `/compact-warning project unattended on`. When you are back, run it with
+`off`.
 
 ### Subagents
 
@@ -128,7 +152,7 @@ prints a report:
 Health: working
 Context: 116k of 967k tokens, 12% of auto-compact
 Nudges: at 774k and 851k tokens, none sent yet
-Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on
+Settings: warn 80%, stop 88%, reserve 30k, continue on, unattended off, subagents on
 Settings and commands: /compact-warning help
 Claude Code: 2.1.337
 Updates: automatic
@@ -173,6 +197,7 @@ conversation instead:
 │ warn: 80%               default 80% · first nudge                            │
 │ stop: 300k  ⏎ submit    Set stop to 300k.                                    │
 │ reserve: 30k            default 30k · room for the hand-over                 │
+│ continue: on ▾          default on · go on after /compact                    │
 │ unattended: off ▾       default off · compact without asking                 │
 │ subagents: on ▾         default on · ask subagents too                       │
 ╰──────────────────────────────────────────────────────────────────────────────╯
@@ -191,6 +216,7 @@ conversation instead:
 | `warn` | 80% | The first nudge: a percentage of the auto-compaction point, or a context size such as `250k`. |
 | `stop` | 88% | The second nudge, in the same two forms. |
 | `reserve` | 30k | Room for the hand-over. On a small window, both nudges come earlier, so that this many tokens remain before auto-compaction. `0` turns it off. |
+| `continue` | on | On: after the `/compact` of a nudge, the mod tells Claude to go on. Off: Claude waits for you. |
 | `unattended` | off | On: when the turn with the proposal ends, the mod compacts and tells Claude to continue. Off: it fills the prompt box and waits for Enter. |
 | `subagents` | on | On: a subagent is asked for its instructions before Claude Code compacts it. Off: subagents are left alone. |
 

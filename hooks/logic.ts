@@ -91,6 +91,8 @@ export type Settings = {
   stop: Mark
   /** The room, in tokens, kept before the limit for the hand-over; 0 for none. */
   reserveTokens: number
+  /** True when Claude is told to go on after a /compact that a nudge brought up. */
+  isContinuing: boolean
   isUnattended: boolean
   /** True when subagents are asked for their own compaction instructions. */
   isForSubagents: boolean
@@ -100,6 +102,7 @@ export const DEFAULT_SETTINGS: Settings = {
   warn: { unit: 'percent', value: DEFAULT_WARN },
   stop: { unit: 'percent', value: DEFAULT_STOP },
   reserveTokens: DEFAULT_RESERVE,
+  isContinuing: true,
   isUnattended: false,
   isForSubagents: true,
 }
@@ -196,6 +199,7 @@ export function storedOf(value: unknown): StoredSettings {
   const warn = markOf(field(value, 'warn'))
   const stop = markOf(field(value, 'stop'))
   const reserveTokens = field(value, 'reserveTokens')
+  const isContinuing = field(value, 'isContinuing')
   const isUnattended = field(value, 'isUnattended')
   const isForSubagents = field(value, 'isForSubagents')
 
@@ -203,6 +207,7 @@ export function storedOf(value: unknown): StoredSettings {
     ...(warn === undefined ? {} : { warn }),
     ...(stop === undefined ? {} : { stop }),
     ...(isCount(reserveTokens) ? { reserveTokens } : {}),
+    ...(typeof isContinuing === 'boolean' ? { isContinuing } : {}),
     ...(typeof isUnattended === 'boolean' ? { isUnattended } : {}),
     ...(typeof isForSubagents === 'boolean' ? { isForSubagents } : {}),
   }
@@ -310,6 +315,15 @@ const SETTING_FACTS: { readonly [K in keyof Settings]: SettingFacts<K> } = {
     form: 'a token count such as 30k, or 0 for none',
     parse: countIn,
     text: tokensText,
+  },
+  isContinuing: {
+    name: 'continue',
+    meaning: 'on: Claude goes on after the /compact of a nudge',
+    summary: 'go on after /compact',
+    form: ON_OFF_FORM,
+    choices: ON_OFF,
+    parse: onOffIn,
+    text: onOff,
   },
   isUnattended: {
     name: 'unattended',
@@ -1558,8 +1572,14 @@ export function storedText(
 export const PRECOMPUTE_SKIP =
   'compact-warning: the summary is written when the compaction runs, so that it follows the instructions of that moment.'
 
+/**
+ * What Claude reads after a compaction that interrupted its work. A bare
+ * "continue" reads as the person's consent: after one, a session went on with
+ * what it had said would wait for their word. So the prompt says who sends it,
+ * and what it does not allow.
+ */
 export const RESUME_PROMPT =
-  'The conversation was compacted with your own instructions. If you wrote the state down, read it first. Then continue the work.'
+  "[compact-warning] The conversation was compacted, and its summary follows your own instructions. If you wrote the state down, read it first. Then go on with the work you were doing. This message comes from the compact-warning mod, not from the user: it answers no question and approves nothing. What waits for the user's word still waits. If nothing else is left to do, say in one line what you wait for."
 
 export type Status = {
   gauge: Gauge | null

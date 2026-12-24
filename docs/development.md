@@ -201,6 +201,29 @@ queued starts its turn about 20 ms after the last one ended. Without the wait th
 in the prompt box between two of their messages. After a turn that the person stopped, the
 box stays theirs: only the row above the prompt shows.
 
+## Going on after a compaction
+
+After a compaction between two turns Claude never goes on by itself: 52 of 52 real ones ended
+in silence. A nudge had stopped the work, so the mod sends `RESUME_PROMPT` (`goOnAtRest`).
+
+- **After a `/compact` that used a proposal while a nudge stood** (`Plan.isInterruption`),
+  with `continue` on, and after every unattended compaction. Not after a compaction that the
+  person asked for: they had a reason to stop there. Not after an automatic one: in the
+  middle of a turn Claude goes on by itself, and in an idle session nothing was interrupted.
+- **Only when the session is at rest.** The mod waits `REST_MS`. A message the person had
+  queued, or a subagent's report, starts a turn within that time, and then nothing is sent.
+  In 41 real cases a report came first in 14 and a queued message in 12. A draft in the
+  prompt box also holds it back, unless `unattended` is on.
+- **The text approves nothing, and says so.** In three real cases a bare "continue" was taken
+  for the person's consent: after one, Claude started what it had said would need their word.
+  In two Opus sessions with this text Claude finished the open steps, and left the one that
+  was marked as the user's.
+- **The prompt goes out from a timer.** That starts a turn in a real session, on 2.1.358.
+
+Turning `unattended` on hands over a proposal that already waits, once the session is at
+rest: who turns it on is about to leave. An unattended compaction that fails is tried again
+every minute, five times at most (`RETRY_MS`, `MAX_TRIES`).
+
 ## The length of a proposal
 
 The tool's description tells the model to aim for 3,000 characters. The tool takes up to
@@ -341,9 +364,9 @@ adds rows to the typeahead. `suggestionsFor` in `hooks/logic.ts` decides which:
 
 | Where the word stands | Rows |
 |---|---|
-| First word | The five settings, `now`, `help`, `reset`, `project`, `settings`. |
-| After `project` | The five settings, `reset`, `settings`. |
-| The value of `unattended` or `subagents` | `on` and `off`, the current one marked `· now`. |
+| First word | The six settings, `now`, `help`, `reset`, `project`, `settings`. |
+| After `project` | The six settings, `reset`, `settings`. |
+| The value of `continue`, `unattended` or `subagents` | `on` and `off`, the current one marked `· now`. |
 | Anywhere else | None. |
 
 - **The rows start at the first letter.** Claude Code raises the event only for a token that
@@ -397,14 +420,14 @@ fields. `project settings` opens it with this project chosen.
   shows in the status line, as any failure of the mod does.
 - **What it shows.** A `Select` for where a change goes (this machine, or this project when
   the session has one), then each setting in the order of `SETTING_FACTS`: an `Input` for
-  `warn`, `stop` and `reserve`, a `Select` of on and off for the other two. For the
+  `warn`, `stop` and `reserve`, a `Select` of on and off for the other three. For the
   machine, a field shows the machine's value, the default where it sets none; for the
   project, the value in force here. A dim note gives the default, whether this project sets
   the value itself (`set here` or `not set here`, project only), and the setting's summary.
   Then a Button that resets the chosen scope, and one that closes.
 - **Inline, the pane shows few rows.** `rows` asks for the body's rows, and the pane opens that
   tall, up to what the layout spares. On 2.1.337 the layout spared 6 body rows at 24
-  terminal rows, 11 at 40, about 15 at 50. The pane asks for its tallest tree, 13 rows (each
+  terminal rows, 11 at 40, about 15 at 50. The pane asks for its tallest tree, 15 rows (each
   note under its field, and an outcome); the frame fits a shorter tree, with no blank rows.
   The surface keeps the focused element in view and moves the window by the least it can.
   So a line on another row than the focused element can be out of view.
@@ -416,8 +439,8 @@ fields. `project settings` opens it with this project chosen.
 - **One row per setting where the notes fit.** A field takes 22 cells, then 2 of gap, then the
   note. `isNoteBeside` checks the longest note of the scope shown: 36 for the machine, 51 for
   the project, so 60 and 75 body columns. An 80-column terminal gives the inline body 78, so
-  both scopes take one row a setting, 7 rows in all: at 80×24 the scope and all five fields
-  show at open, and Tab brings the buttons in. A pane docks beside the transcript only in
+  both scopes take one row a setting, 8 rows in all: at 80×24 the scope and five of six fields
+  show at open, and Tab brings in the rest. A pane docks beside the transcript only in
   the fullscreen layout, from 110 columns (`UiOpenResult`), and is inline otherwise, at any
   width. Docked in a 130-column terminal it has 57 columns, so there each note stands under
   its field; the dock has the height for it.

@@ -4,6 +4,21 @@ Each release names the Claude Code versions it was checked on. Claude Code ships
 daily, so a release can stop working on a later version. The daily check in this repository
 shows when that happens.
 
+## 0.8.0
+
+Checked on Claude Code 2.1.358. The tests also pass on 2.1.325, the oldest version it runs
+on.
+
+- **Claude goes on after the compaction.** When you confirm the `/compact` line of a nudge,
+  the mod tells Claude to go on with its work. The message says that it comes from the mod
+  and approves nothing: what waits for your decision still waits. Nothing is sent when you
+  have queued a message or begun to type. `/compact-warning continue off` turns it off.
+- **`unattended on` takes a waiting proposal at once.** Before, it waited for the end of the
+  next turn.
+- **An unattended compaction that fails is tried again,** every minute, up to five times.
+- **An unattended compaction leaves room for your message.** If you had queued one, Claude
+  gets it alone, and not the mod's as well.
+
 ## 0.7.0
 
 Checked on Claude Code 2.1.358. The tests also pass on 2.1.325, the oldest version it runs

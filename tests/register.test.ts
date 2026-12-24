@@ -3,6 +3,8 @@ import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, On, SessionMessage, SessionUsage } from 'claude-code'
 
 const TOOL = 'mcp__compact-warning__propose_compact'
+/** How the prompt begins that tells Claude to go on after a compaction. */
+const GO_ON = /^\[compact-warning\] The conversation was compacted, and its summary follows your own instructions\./
 /** The id of the call that proposes, unless a test gives another. */
 const CALL = 'toolu_1'
 /** What every summary is told once the mod has asked for something: its notes are over. */
@@ -458,7 +460,7 @@ test('/compact-warning prints the report, and after a failure what to do', async
 
   const before = await $.command.run(STATUS_COMMAND)
   expect(before.text).toContain('Health: working\nContext: 116k of 967k tokens, 12% of auto-compact')
-  expect(before.text).toContain('Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on\n')
+  expect(before.text).toContain('Settings: warn 80%, stop 88%, reserve 30k, continue on, unattended off, subagents on\n')
   expect(before.text).toContain(`Claude Code: ${VERSION}`)
 
   w.isUsageBroken = true
@@ -477,9 +479,9 @@ test('/compact-warning changes a setting for every session, and puts the default
   const set = await $.command.run({ ...STATUS_COMMAND, args: 'stop 300k' })
   expect(set.text).toContain('Set stop to 300k.\n\nHealth: working')
   expect(set.text).toContain('Nudges: at 300k tokens, none sent yet')
-  expect(set.text).toContain('Settings: warn 80%, stop 300k, reserve 30k, unattended off, subagents on\n')
+  expect(set.text).toContain('Settings: warn 80%, stop 300k, reserve 30k, continue on, unattended off, subagents on\n')
   const both = await $.command.run({ ...STATUS_COMMAND, args: 'warn 250k' })
-  expect(both.text).toContain('Settings: warn 250k, stop 300k, reserve 30k, unattended off, subagents on\n')
+  expect(both.text).toContain('Settings: warn 250k, stop 300k, reserve 30k, continue on, unattended off, subagents on\n')
   expect(both.text).toContain('Nudges: at 250k and 300k tokens, none sent yet')
 
   // The change holds at once, without a reload.
@@ -501,7 +503,7 @@ test('/compact-warning changes a setting for every session, and puts the default
   const reset = await $.command.run({ ...STATUS_COMMAND, args: 'reset' })
   expect(reset.text).toContain('Put the settings back to their defaults.')
   expect(reset.text).toContain('Nudges: at 774k and 851k tokens')
-  expect(reset.text).toContain('Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on\n')
+  expect(reset.text).toContain('Settings: warn 80%, stop 88%, reserve 30k, continue on, unattended off, subagents on\n')
 })
 
 test('a project change holds at once in this session, and the report shows it', async ($, on) => {
@@ -513,7 +515,7 @@ test('a project change holds at once in this session, and the report shows it', 
   expect(set.text).toContain('Set stop to 300k for this project.\n\nHealth: working')
   expect(set.text).toContain(
     [
-      'Settings: warn 80%, stop 300k, reserve 30k, unattended off, subagents on',
+      'Settings: warn 80%, stop 300k, reserve 30k, continue on, unattended off, subagents on',
       'Set for this project: stop 300k',
       'Settings and commands: /compact-warning help',
       'Claude Code:',
@@ -536,7 +538,7 @@ test('another project does not get it, and a report right after /cd shows the ne
   // The same store, read from another root.
   w.root = '/work/app2'
   const there = await $.command.run(STATUS_COMMAND)
-  expect(there.text).toContain('Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on\n')
+  expect(there.text).toContain('Settings: warn 80%, stop 88%, reserve 30k, continue on, unattended off, subagents on\n')
   expect(there.text).not.toContain('Set for')
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []).toEqual([])
 })
@@ -579,7 +581,7 @@ test("a folder around the project applies, and the project's own setting wins ov
   const report = await $.command.run(STATUS_COMMAND)
   expect(report.text).toContain(
     [
-      'Settings: warn 70%, stop 300k, reserve 30k, unattended on, subagents on',
+      'Settings: warn 70%, stop 300k, reserve 30k, continue on, unattended on, subagents on',
       'Set for /work: stop 400k, unattended on',
       'Set for this project: stop 300k',
       'Settings and commands: /compact-warning help',
@@ -601,7 +603,7 @@ test("project reset removes only the project's own settings", async ($, on) => {
   const reset = await $.command.run({ ...STATUS_COMMAND, args: 'project reset' })
   expect(reset.text).toContain("Removed this project's settings.\n\nHealth: working")
   expect(reset.text).toContain(
-    'Settings: warn 80%, stop 88%, reserve 30k, unattended on, subagents on\nSet for /work: unattended on\nSettings and commands',
+    'Settings: warn 80%, stop 88%, reserve 30k, continue on, unattended on, subagents on\nSet for /work: unattended on\nSettings and commands',
   )
 
   const again = await $.command.run({ ...STATUS_COMMAND, args: 'project reset' })
@@ -622,7 +624,7 @@ test("plain reset leaves the project's settings, and says so", async ($, on) => 
     'Put the settings back to their defaults. This project keeps its own.\n\nHealth: working',
   )
   expect(reset.text).toContain(
-    'Settings: warn 80%, stop 300k, reserve 30k, unattended off, subagents on\nSet for this project: stop 300k\n',
+    'Settings: warn 80%, stop 300k, reserve 30k, continue on, unattended off, subagents on\nSet for this project: stop 300k\n',
   )
 })
 
@@ -678,7 +680,7 @@ test('a session whose root cannot be read uses the machine settings, and refuses
   const report = await $.command.run(STATUS_COMMAND)
   expect(report.text).toContain('Health: working')
   expect(report.text).toContain(
-    'Settings: warn 80%, stop 88%, reserve 30k, unattended on, subagents on\nSettings and commands: /compact-warning help\nClaude Code:',
+    'Settings: warn 80%, stop 88%, reserve 30k, continue on, unattended on, subagents on\nSettings and commands: /compact-warning help\nClaude Code:',
   )
 
   const refused = await $.command.run({ ...STATUS_COMMAND, args: 'project stop 300k' })
@@ -770,6 +772,8 @@ const MACHINE_PANE = [
   'default 88% · second nudge',
   'reserve: 30k [reserve-0]',
   'default 30k · room for the hand-over',
+  'continue: on (on/off)',
+  'default on · go on after /compact',
   'unattended: off (on/off)',
   'default off · compact without asking',
   'subagents: on (on/off)',
@@ -790,7 +794,7 @@ test('settings opens the pane, and says so', async ($, on) => {
       title: 'compact-warning settings',
       focus: true,
       closeOnEscape: true,
-      rows: 13,
+      rows: 15,
       columns: 64,
     },
   ])
@@ -833,6 +837,8 @@ test("a field changes the machine's setting through the command's parser, and th
     'default 88% · second nudge',
     'reserve: 30k [reserve-2]',
     'default 30k · room for the hand-over',
+    'continue: on (on/off)',
+    'default on · go on after /compact',
     'unattended: on (on/off)',
     'Set unattended to on. (success)',
     'subagents: on (on/off)',
@@ -844,7 +850,7 @@ test("a field changes the machine's setting through the command's parser, and th
 
   // The change holds for the session, as the command's would.
   expect((await $.command.run(STATUS_COMMAND)).text).toContain(
-    'Settings: warn 80%, stop 300k, reserve 30k, unattended on, subagents on\n',
+    'Settings: warn 80%, stop 300k, reserve 30k, continue on, unattended on, subagents on\n',
   )
   expect(w.opened.length).toBe(1)
 })
@@ -863,7 +869,7 @@ test('a wrong value shows the refusal, and changes nothing', async ($, on) => {
       .with(4, 'Give stop a percentage such as 80%, or a token count such as 250k. (warning)'),
   )
   expect((await $.command.run(STATUS_COMMAND)).text).toContain(
-    'Settings: warn 80%, stop 88%, reserve 30k, unattended off, subagents on\n',
+    'Settings: warn 80%, stop 88%, reserve 30k, continue on, unattended off, subagents on\n',
   )
 
   // Corrected, it takes, and the field shows the value in force, as written.
@@ -899,6 +905,8 @@ test("a reset for the project the pane showed removes nothing once the session i
     'default 88% · not set here · second nudge',
     'reserve: 30k [reserve-1]',
     'default 30k · not set here · room for the hand-over',
+    'continue: on (on/off)',
+    'default on · not set here · go on after /compact',
     'unattended: off (on/off)',
     'default off · not set here · compact without asking',
     'subagents: on (on/off)',
@@ -1066,6 +1074,8 @@ test("the pane's scope switches to this project, whose change holds here and is 
     'default 88% · not set here · second nudge',
     'reserve: 30k [reserve-0]',
     'default 30k · not set here · room for the hand-over',
+    'continue: on (on/off)',
+    'default on · not set here · go on after /compact',
     'unattended: off (on/off)',
     'default off · not set here · compact without asking',
     'subagents: on (on/off)',
@@ -1087,9 +1097,9 @@ test("the pane's scope switches to this project, whose change holds here and is 
   // A reset's outcome stands just above the buttons, and stop's row shows its note again.
   await ui.press({ key: 'reset' })
   expect(await readPane(ui)).toEqual([
-    ...project.slice(0, 11).map(line => line.replace('-0]', '-2]')),
+    ...project.slice(0, 13).map(line => line.replace('-0]', '-2]')),
     "Removed this project's settings. (success)",
-    ...project.slice(11),
+    ...project.slice(13),
   ])
   await ui.unmount()
 
@@ -1108,9 +1118,9 @@ test("reset puts the machine's settings back, and Close closes the pane", async 
 
   await ui.press({ key: 'reset' })
   expect(await readPane(ui)).toEqual([
-    ...MACHINE_PANE.slice(0, 11).map(line => line.replace('-0]', '-1]')),
+    ...MACHINE_PANE.slice(0, 13).map(line => line.replace('-0]', '-1]')),
     'Put the settings back to their defaults. (success)',
-    ...MACHINE_PANE.slice(11),
+    ...MACHINE_PANE.slice(13),
   ])
 
   await ui.press({ key: 'close' })
@@ -1860,7 +1870,7 @@ test('unattended, the mod compacts and tells the session to go on', async ($, on
   await clock.advance(1000)
   expect(w.compactions).toEqual([{ trigger: 'plugin', instructions: `Keep the plan.\n\n${SPENT}` }])
   expect(w.prompts.map(prompt => prompt.text)).toEqual([
-    'The conversation was compacted with your own instructions. If you wrote the state down, read it first. Then continue the work.',
+    expect.stringMatching(GO_ON) as unknown as string,
   ])
 })
 
@@ -2801,6 +2811,129 @@ test('a call right after a rewind is refused, also when no prompt of the person 
   expect((await propose($, 'Keep the plan.', { tool_use_id: 'toolu_2' })).deny).toMatch(/^Not stored/)
 })
 
+/** A nudge, a proposal, and the line in the prompt box: where the person presses Enter. */
+async function nudged($: Engine, clock: Clock): Promise<void> {
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+}
+
+/** The person presses Enter on the line, and the compaction runs. */
+async function enterLine($: Engine, w: World): Promise<void> {
+  w.draft = ''
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'Keep the plan.' })
+}
+
+test('after the /compact of a nudge Claude is told to go on, once', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await nudged($, clock)
+  await enterLine($, w)
+  await clock.advance(499)
+  expect(w.prompts).toEqual([])
+  await clock.advance(1)
+  expect(w.prompts).toEqual([{ text: expect.stringMatching(GO_ON) as unknown as string, context: [] }])
+  await clock.advance(5000)
+  expect(w.prompts.length).toBe(1)
+})
+
+test('what comes next is left to a queued message, a report, or a person who writes', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await nudged($, clock)
+  await enterLine($, w)
+  await clock.advance(20)
+  await $.turn.start({ text: 'continue as you were', turnId: 't2' })
+  await clock.advance(5000)
+  expect(w.prompts).toEqual([])
+  await $.turn.complete({ ...TURN_END, turnId: 't2' })
+
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  await enterLine($, w)
+  w.draft = 'first look at'
+  await clock.advance(5000)
+  expect(w.prompts).toEqual([])
+})
+
+test('Claude is not told to go on when no nudge had stopped it', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(21) })
+  await $.session.start(START)
+
+  // The person asked for it, at a point of their own.
+  await propose($, 'Keep the plan.', ASKED)
+  await endTurn($, clock)
+  await enterLine($, w)
+  await clock.advance(5000)
+
+  // Their own words, at a nudge with no proposal.
+  w.tokens = at(85)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'my own' })
+  await clock.advance(5000)
+
+  // An automatic one, in a turn or of an idle session.
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+  await clock.advance(5000)
+  expect(w.compactions.length).toBe(3)
+  expect(w.prompts).toEqual([])
+})
+
+test('with continue off, and after a cancelled compaction, nothing is sent', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), compactionError: 'Request was aborted.' })
+  await nudged($, clock)
+  await enterLine($, w).catch(() => undefined)
+  await clock.advance(5000)
+  expect(w.prompts).toEqual([])
+
+  w.compactionError = undefined
+  expect((await $.command.run({ ...STATUS_COMMAND, args: 'continue off' })).text).toContain('Set continue to off.')
+  await enterLine($, w)
+  await clock.advance(5000)
+  expect(w.compactions.length).toBe(1)
+  expect(w.prompts).toEqual([])
+})
+
+test('unattended goes on also with continue off and past a draft that was left behind', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), draft: 'half a thought', settings: { isUnattended: true, isContinuing: false } })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  await clock.advance(500)
+
+  expect(w.compactions.length).toBe(1)
+  expect(w.prompts.length).toBe(1)
+  expect(w.draft).toBe('half a thought')
+})
+
+test('unattended turned on while a proposal waits compacts at once, and not while a turn runs', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await nudged($, clock)
+  await $.turn.start({ text: 'report', turnId: 't2' })
+  await $.command.run({ ...STATUS_COMMAND, args: 'unattended on' })
+  await clock.advance(5000)
+  expect(w.compactions).toEqual([])
+
+  // Turned off and on again when the session is idle: the person leaves now.
+  await $.command.run({ ...STATUS_COMMAND, args: 'unattended off' })
+  await $.turn.complete({ ...TURN_END, turnId: 't2' })
+  await clock.advance(5000)
+  expect(w.compactions).toEqual([])
+  await $.command.run({ ...STATUS_COMMAND, args: 'project unattended on' })
+  await clock.advance(1000)
+  expect(w.compactions.map(each => each.trigger)).toEqual(['plugin'])
+  expect(w.prompts.length).toBe(1)
+  expect(w.draft).toBe('')
+})
+
 test('a proposal that an older version took far below the nudges goes at the next step', async ($, on) => {
   const clock = mock.clock(on)
   // As one real session held it after an update: taken at 21%, offered, and 301k tokens old.
@@ -2839,6 +2972,8 @@ test('messages that the person queues during one step bring the nudge once', asy
 
   for (const words of ['one', 'two', 'three']) {
     await say($, words)
+    // Such a message goes into the running turn, and the conversation's rows do not list it.
+    w.entered = []
   }
 
   expect([notes(w), w.toasts.length]).toEqual([[['warn'], [], []], 1])
@@ -3001,4 +3136,58 @@ test('a valid proposal stays when the context is a little under the nudge that a
   w.tokens = at(79.8)
   await say($, 'and the tests')
   expect([line, w.draft]).toEqual(['/compact Keep the plan.', '/compact Keep the plan.'])
+})
+
+test('unattended, a compaction that fails is tried again by itself, a few times', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), settings: { isUnattended: true }, compactionError: 'Connection error.' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  await clock.advance(59_000)
+  w.compactionError = undefined
+  expect(w.compactions).toEqual([])
+  await clock.advance(2000)
+  expect(w.compactions.length).toBe(1)
+  await clock.advance(500)
+  expect(w.prompts.length).toBe(1)
+})
+
+test('unattended, a compaction that keeps failing is left after five more tries', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), settings: { isUnattended: true }, compactionError: 'Connection error.' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+
+  for (let minute = 0; minute < 6; minute += 1) {
+    await clock.advance(61_000)
+  }
+
+  w.compactionError = undefined
+  await clock.advance(10 * 60_000)
+  expect(w.compactions).toEqual([])
+})
+
+test('no prompt to go on is sent into a compaction that the person starts right after', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await nudged($, clock)
+  await enterLine($, w)
+  w.compactionHold = new Promise<void>(() => undefined)
+  void $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'my own' })
+  await clock.advance(5000)
+  expect(w.prompts).toEqual([])
+})
+
+test('another setting leaves a proposal that waits where it is', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), settings: { isUnattended: true } })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  // Offered to the person, who is at the prompt and changes something else.
+  await $.command.run(NOW_COMMAND)
+  await $.command.run({ ...STATUS_COMMAND, args: 'stop 90%' })
+  await clock.advance(5000)
+  expect(w.compactions).toEqual([])
 })

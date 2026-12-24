@@ -187,7 +187,7 @@ const SETTINGS_TTL_MS = 10 * 1000
  * spares at most about a third of the terminal less the frame: 6 body rows at
  * 24 terminal rows, 11 at 40, about 15 at 50.
  */
-const PANE_ROWS = 13
+const PANE_ROWS = 15
 /** The body columns the settings pane asks for when docked. */
 const PANE_COLUMNS = 64
 /** The wait for the pane's redraw before its outcome's row is scrolled into view. */
@@ -198,6 +198,9 @@ const REVEAL_AFTER_MS = 150
  * the hand-over then waits for the end of that turn.
  */
 const REST_MS = 500
+/** The wait before an unattended compaction that failed is tried again, and how often it is. */
+const RETRY_MS = 60 * 1000
+const MAX_TRIES = 5
 const LONG_TOAST_MS = 10 * 1000
 /** How long the line of the start check stays above the prompt. */
 const GREETING_MS = 10 * 1000
@@ -250,6 +253,8 @@ let isInteractive = true
 let runningTurn: string | undefined
 /** True in the turn that the prompt of `now` started: the person's request holds until the next one. */
 let isAskedTurn = false
+/** How often the unattended compaction has failed since the last one that ran. */
+let failedTries = 0
 /** Counts the hand-overs that were put off, so that only the last one runs. */
 let handOverSerial = 0
 
@@ -937,9 +942,13 @@ async function compactUnattended($: Engine): Promise<void> {
       return
     }
 
-    // After a failure the end of the next turn tries again. After a cancel it is the person's to start.
+    // After a cancel it is the person's to start. After a failure the mod tries
+    // again: nobody is there to do it, and no turn may come whose end would.
     if (isCancelled(messageOf(error))) {
       await decline($)
+    } else if (failedTries < MAX_TRIES) {
+      failedTries += 1
+      await handOverAtRest($, 'answer', RETRY_MS)
     }
 
     return offerWithToast($, false)
@@ -953,7 +962,34 @@ async function compactUnattended($: Engine): Promise<void> {
     return
   }
 
+  failedTries = 0
   await reset($)
+  goOnAtRest($)
+}
+
+/**
+ * Tells Claude to go on after a compaction that interrupted its work, once the
+ * session is at rest. Not when something else has started a turn: a message
+ * that the person had queued, or a report.
+ */
+function goOnAtRest($: Engine): void {
+  $.clock.after(REST_MS, () => {
+    if (runningTurn === undefined) {
+      void guarded($, 'the prompt to go on', () => goOn($))
+    }
+  })
+}
+
+async function goOn($: Engine): Promise<void> {
+  const { isUnattended } = await settingsNow($)
+  const { text } = await $.prompt.read()
+
+  // Who has begun to write will say what comes next. With `unattended` on
+  // nobody is there, and a draft that was left behind holds nothing up.
+  if ((await read($, isCompacting)) || (text.trim() !== '' && !isUnattended)) {
+    return
+  }
+
   await $.prompt.submit({ text: RESUME_PROMPT })
 }
 
@@ -964,13 +1000,13 @@ type TurnEnd = TurnCompleteInput['reason']
  * Hands the proposal over once the session is at rest: when nothing has started
  * for a moment. A turn or a compaction that starts puts it off to its own end.
  */
-async function handOverAtRest($: Engine, end: TurnEnd): Promise<void> {
+async function handOverAtRest($: Engine, end: TurnEnd, delay = REST_MS): Promise<void> {
   const stored = await read($, proposal)
   handOverSerial += 1
   const serial = handOverSerial
 
   if (stored !== null) {
-    $.clock.after(REST_MS, () => {
+    $.clock.after(delay, () => {
       if (serial === handOverSerial && runningTurn === undefined) {
         void guarded($, 'the hand-over', () => handOver($, end))
       }
@@ -1172,6 +1208,8 @@ type Plan = {
   instructions: string
   /** True for the mod's own line with no proposal behind it: a person's /compact with it does not run. */
   isSpent: boolean
+  /** True when a nudge stopped Claude for this compaction, and it proposed: its work goes on afterwards. */
+  isInterruption: boolean
 }
 
 /**
@@ -1189,7 +1227,11 @@ async function planCompaction($: Engine, typed: string): Promise<Plan> {
   const isStored = stored !== null && (typed === '' || isOurs || typed === stored.instructions)
   const instructions = isStored ? instructionsFor(stored, await measure($)) : typed
 
-  return { instructions: withNotesSpent(instructions), isSpent: stored === null && isOurs }
+  return {
+    instructions: withNotesSpent(instructions),
+    isSpent: stored === null && isOurs,
+    isInterruption: isStored && (await read($, told)) !== 'none',
+  }
 }
 
 /** The same for a subagent, whose own proposal applies when the compaction comes without instructions. */
@@ -1201,13 +1243,15 @@ async function planSubagentCompaction($: Engine, id: string, typed: string): Pro
   }
 
   if (held.proposal === null || typed !== '') {
-    return { instructions: withNotesSpent(typed), isSpent: false }
+    return { instructions: withNotesSpent(typed), isSpent: false, isInterruption: false }
   }
 
   // A reading that fails holds no instructions back: their age is then unknown.
   const reading = await measureSubagent($, id).catch(() => undefined)
 
-  return { instructions: withNotesSpent(instructionsFor(held.proposal, reading ?? null)), isSpent: false }
+  const instructions = withNotesSpent(instructionsFor(held.proposal, reading ?? null))
+
+  return { instructions, isSpent: false, isInterruption: false }
 }
 
 /**
@@ -1313,6 +1357,13 @@ async function applyChange($: Engine, here: SettingsHere, request: PaneRequest):
   }
 
   await saveSettings($, key, request.kind === 'set' ? request.change : undefined)
+
+  // Who turns `unattended` on is about to leave: a proposal that waits goes now,
+  // also one whose compaction they had cancelled.
+  if (request.kind === 'set' && request.change.isUnattended === true) {
+    await update($, proposal, held => (held === null ? held : { ...held, isDeclined: false }))
+    await handOverAtRest($, 'answer')
+  }
 
   return { text: changedText(request, project, layers), isRefused: false }
 }
@@ -1658,7 +1709,15 @@ export const register: Register = on => {
         await update($, isCompacting, () => false)
 
         if (isDone) {
-          return reset($)
+          await reset($)
+
+          // An automatic compaction in the middle of a turn goes on by itself. One of an
+          // idle session interrupts nothing.
+          if (e.trigger === 'manual' && plan?.isInterruption === true && (await settingsNow($)).isContinuing) {
+            goOnAtRest($)
+          }
+
+          return
         }
 
         // A compaction that was cancelled, failed or skipped leaves the proposal. It
