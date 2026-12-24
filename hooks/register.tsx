@@ -2,6 +2,10 @@
 // takes the compaction it proposes at a breakpoint, and hands the person a
 // ready /compact line. An automatic compaction uses the same instructions.
 //
+// A proposal needs a reason: a nudge that stands, or the person asked. It is
+// kept only while it can still be used. When its state leaves the conversation,
+// or no compaction is due any more, it goes, and its line leaves the prompt box.
+//
 // A subagent has nobody at a prompt, and no mod can start its compaction. So
 // the mod sends it a message shortly before Claude Code compacts it, to ask
 // for its instructions, and that compaction gets them.
@@ -15,18 +19,22 @@
 // line above the prompt says for a few seconds that the checks passed.
 
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, EngineInterface, PromptSubmitArgs, Register } from 'claude-code'
+import type { AgentInfo, EngineInterface, PromptSubmitArgs, Register, TurnCompleteInput } from 'claude-code'
 
-import type { Gauge, PanePlace, PaneResult, Proposal, Scope } from '../types'
+import type { Gauge, NudgePlace, PanePlace, PaneResult, Proposal, Scope, Told } from '../types'
 import {
+  ASKED_DESCRIPTION,
+  ASKED_INPUT,
   CLOSE_LABEL,
   COMMAND,
   INSTRUCTIONS_DESCRIPTION,
+  LINE_IS_SPENT,
   MAX_SUBAGENT_ASKS,
   MAX_TASKS,
   MIN_VERSION,
   NOW_CONSENT,
   NO_PROJECT,
+  NUDGE_IS_OFF,
   PANE_BUTTONS_ROW,
   PANE_FIELD_COLUMNS,
   PANE_GAP_COLUMNS,
@@ -40,12 +48,15 @@ import {
   STALE_NOTE,
   STALE_TOKENS,
   SUBAGENTS_OFF,
+  SUBAGENT_NOT_DUE,
   SUBAGENT_STORED,
   TOOL_DESCRIPTION,
   TOOL_NAME,
   UPDATES_NOTICE,
   UPDATES_TOLD_KEY,
   ageOf,
+  aloneNudgeText,
+  aloneStoredText,
   askedText,
   asksSubagents,
   changedText,
@@ -57,21 +68,32 @@ import {
   foldersFor,
   gaugeOf,
   greetingText,
-  hasShrunk,
+  hasGrown,
+  holdsCall,
   helpText,
   installOf,
   instructionsFor,
   isAutoUpdated,
+  isCancelled,
   isCommandDraft,
   isSamePlace,
+  marginOf,
   isNoteBeside,
+  isDue,
+  isFilledLine,
   isGone,
   isNoticeDue,
+  isNowTurn,
+  isNudgeGone,
+  isOffered,
   isOlder,
   isOwnPrompt,
+  isRenewal,
   isStronger,
+  isToHandOver,
   levelOf,
   notAskedText,
+  notDueText,
   notSavedText,
   nowNeedsText,
   nowText,
@@ -89,6 +111,7 @@ import {
   readyHint,
   readyText,
   refusalOf,
+  renewedText,
   reportText,
   requestOf,
   resetLabel,
@@ -97,6 +120,7 @@ import {
   scrollTargetOf,
   scopeOptionsOf,
   settingsOf,
+  standingOf,
   statusText,
   stoppedOf,
   storedOf,
@@ -109,6 +133,8 @@ import {
   taskOf,
   thresholdsOf,
   toastText,
+  tokensText,
+  withNotesSpent,
 } from './logic'
 import type { GreetingText, Layer, PaneRequest, Settings, StoredSettings, Task, Updates } from './logic'
 
@@ -132,7 +158,10 @@ type Consented = PromptSubmitArgs & { consent?: string }
 const OWN_TOOL = /^mcp__compact-warning__propose_compact$/
 
 const told = atom({ plugin: 'compact-warning', key: 'told' } as const, 'none')
+const toldAt = atom({ plugin: 'compact-warning', key: 'toldAt' } as const, null)
 const proposal = atom({ plugin: 'compact-warning', key: 'proposal' } as const, null)
+const filledLine = atom({ plugin: 'compact-warning', key: 'filledLine' } as const, null)
+const isCompacting = atom({ plugin: 'compact-warning', key: 'isCompacting' } as const, false)
 const gauge = atom({ plugin: 'compact-warning', key: 'gauge' } as const, null)
 const isRowHidden = atom({ plugin: 'compact-warning', key: 'isRowHidden' } as const, false)
 const greeting = atom({ plugin: 'compact-warning', key: 'greeting' } as const, null)
@@ -163,12 +192,18 @@ const PANE_ROWS = 13
 const PANE_COLUMNS = 64
 /** The wait for the pane's redraw before its outcome's row is scrolled into view. */
 const REVEAL_AFTER_MS = 150
-/** The wait between the end of a turn and an unattended compaction. */
-const UNATTENDED_DELAY_MS = 500
+/**
+ * The wait between the end of a turn and the hand-over. A message that the
+ * person queued starts its turn within this time (about 20 ms on 2.1.358), and
+ * the hand-over then waits for the end of that turn.
+ */
+const REST_MS = 500
 const LONG_TOAST_MS = 10 * 1000
 /** How long the line of the start check stays above the prompt. */
 const GREETING_MS = 10 * 1000
 const ERROR_LENGTH = 160
+/** How much of a prompt is kept to find it again in the conversation. */
+const PROMPT_LENGTH = 200
 const COMMAND_DESCRIPTION =
   'Show how close this session is to auto-compaction, get a /compact line now, or change a setting'
 
@@ -187,6 +222,8 @@ type SettingsHere = {
   /** Undefined when the session's root cannot be read. */
   project: string | undefined
   layers: Layer[]
+  /** False when a part could not be read, and so counts as not set. */
+  isWhole: boolean
 }
 
 let limitCache: (Limit & { window: number; at: number }) | undefined
@@ -200,7 +237,21 @@ let engineVersion: string | undefined
  * hooks pass every event on, and the start line and the report say why.
  */
 let isOff = false
-let lastError: string | undefined
+/**
+ * The failures of the mod's own work that still stand, by where they came up.
+ * One goes when the same work succeeds again.
+ */
+const errors = new Map<string, string>()
+/** The failures that a toast has named: each is named once, also when it comes and goes. */
+const toasted = new Set<string>()
+/** False for a `-p` run and the SDK: nobody is at a prompt, unless a surface draws the session. */
+let isInteractive = true
+/** The turn of the main conversation that runs; undefined while none does. */
+let runningTurn: string | undefined
+/** True in the turn that the prompt of `now` started: the person's request holds until the next one. */
+let isAskedTurn = false
+/** Counts the hand-overs that were put off, so that only the last one runs. */
+let handOverSerial = 0
 
 /**
  * The background commands, workflows and monitors that the main conversation
@@ -249,7 +300,14 @@ async function guarded<T>(
   signal?: AbortSignal,
 ): Promise<T | undefined> {
   try {
-    return await job()
+    const result = await job()
+
+    // It works again, so the failure is over. The status line showed it until now.
+    if (errors.delete(where)) {
+      await refresh($).catch(() => undefined)
+    }
+
+    return result
   } catch (error) {
     // An abandoned dispatch (the person interrupted) is no fault of the mod.
     if (signal?.aborted !== true) {
@@ -264,28 +322,45 @@ async function guarded<T>(
 function reportFailure($: Engine, where: string, error: unknown): void {
   const line = `${where}: ${messageOf(error)}`.slice(0, ERROR_LENGTH)
 
-  if (line !== lastError) {
-    lastError = line
+  if (!toasted.has(line)) {
+    toasted.add(line)
     $.ui.toast(errorToast(line), { timeoutMs: LONG_TOAST_MS })
   }
 
+  // The newest failure stands last.
+  errors.delete(where)
+  errors.set(where, line)
   $.ui.status(`error in ${line}`)
+  // The start line says that all is well: it does not stand beside a failure.
+  void endGreeting($).catch(() => undefined)
 }
 
+/** The newest failure that still stands. */
+function lastError(): string | undefined {
+  return [...errors.values()].at(-1)
+}
+
+/** Hears that a part of the settings could not be read. */
+type OnFault = () => void
+
 /** A value from the store; undefined when it cannot be read. */
-async function storedAt($: Engine, key: string): Promise<unknown> {
+async function storedAt($: Engine, key: string, onFault: OnFault): Promise<unknown> {
   try {
     return await $.store.get(key)
   } catch {
+    onFault()
+
     return undefined
   }
 }
 
 /** The session's project; undefined when its root cannot be read. */
-async function projectNow($: Engine): Promise<string | undefined> {
+async function projectNow($: Engine, onFault: OnFault): Promise<string | undefined> {
   try {
     return projectOf(await $.session.root())
   } catch {
+    onFault()
+
     return undefined
   }
 }
@@ -294,19 +369,21 @@ async function projectNow($: Engine): Promise<string | undefined> {
  * The settings of the folders that hold in the project, outermost first. A
  * folder whose settings cannot be read, or hold nothing valid, is left out.
  */
-async function layersOf($: Engine, project: string): Promise<Layer[]> {
+async function layersOf($: Engine, project: string, onFault: OnFault): Promise<Layer[]> {
   let keys: string[]
 
   try {
     keys = await $.store.keys()
   } catch {
+    onFault()
+
     return []
   }
 
   const layers = await Promise.all(
     foldersFor(keys, project).map(async folder => ({
       folder,
-      stored: storedOf(await storedAt($, folderKey(folder))),
+      stored: storedOf(await storedAt($, folderKey(folder), onFault)),
     })),
   )
 
@@ -325,10 +402,14 @@ async function settingsHere($: Engine): Promise<SettingsHere> {
     return settingsCache
   }
 
-  const project = await projectNow($)
-  const layers = project === undefined ? [] : await layersOf($, project)
-  const settings = settingsOf(await storedAt($, SETTINGS_KEY), layers)
-  settingsCache = { settings, project, layers, at: now }
+  let isWhole = true
+  const onFault = () => {
+    isWhole = false
+  }
+  const project = await projectNow($, onFault)
+  const layers = project === undefined ? [] : await layersOf($, project, onFault)
+  const settings = settingsOf(await storedAt($, SETTINGS_KEY, onFault), layers)
+  settingsCache = { settings, project, layers, isWhole, at: now }
 
   return settingsCache
 }
@@ -405,8 +486,12 @@ async function measure($: Engine): Promise<Gauge | null> {
 /** Stores the reading for the row above the prompt and redraws the status line. */
 async function show($: Engine, reading: Gauge | null): Promise<void> {
   const shown = await read($, gauge)
+  const stored = await read($, proposal)
+  // Each write draws the row again. Its age counts in thousands of tokens, and shows only with a proposal.
+  const hasAged = stored !== null && tokensText(shown?.tokens ?? 0) !== tokensText(reading?.tokens ?? 0)
 
   if (
+    hasAged ||
     shown?.percent !== reading?.percent ||
     shown?.limit !== reading?.limit ||
     shown?.isAutoCompact !== reading?.isAutoCompact
@@ -414,15 +499,16 @@ async function show($: Engine, reading: Gauge | null): Promise<void> {
     await update($, gauge, () => reading)
   }
 
-  const stored = await read($, proposal)
+  // While a compaction runs there is nothing to wait for, and none to start.
+  const isBusy = await read($, isCompacting)
 
   $.ui.status(
     statusText({
       gauge: reading,
-      told: await read($, told),
-      hasProposal: stored !== null,
+      told: isBusy ? 'none' : await read($, told),
+      hasProposal: stored !== null && !isBusy,
       age: ageOf(stored, reading),
-      lastError,
+      lastError: lastError(),
     }),
   )
 }
@@ -467,25 +553,152 @@ async function greet($: Engine, line: GreetingText): Promise<void> {
   })
 }
 
-/**
- * The stored proposal, for the context as `reading` measures it. One whose
- * state is gone (`isGone`) is dropped, and the answer is null.
- */
-async function proposalFor($: Engine, reading: Gauge | null): Promise<Proposal | null> {
-  const stored = await read($, proposal)
+/** Puts the /compact line in the prompt box, over what is there. True when the box took it. */
+async function fillLine($: Engine, instructions: string): Promise<boolean> {
+  const { isFilled } = await $.prompt.fill({ text: compactLine(instructions) })
 
-  if (stored === null || !isGone(stored, reading)) {
-    return stored
+  if (isFilled) {
+    // The box can hold a long text in another form, so its own words are what is kept.
+    const { text } = await $.prompt.read()
+    await update($, filledLine, () => ({ instructions, text }))
   }
 
-  return update($, proposal, () => null)
+  return isFilled
+}
+
+/** True when the prompt box holds the mod's own line, as the mod put it there. */
+async function holdsLine($: Engine): Promise<boolean> {
+  const line = await read($, filledLine)
+
+  return line !== null && (await $.prompt.read()).text === line.text
+}
+
+/** Drops the proposal, and takes its line out of the prompt box when it is still there. */
+async function withdraw($: Engine): Promise<void> {
+  await update($, proposal, () => null)
+  await update($, isRowHidden, () => false)
+
+  if (await holdsLine($)) {
+    await $.prompt.fill({ text: '' })
+  }
 }
 
 /**
- * Reads the fill and answers the note for the model when it has reached a
- * nudge the model has not had yet. Of several calls at once, one reads.
+ * True when the state that the proposal describes has left the conversation. A
+ * size or a transcript that cannot be read holds no proposal back.
  */
-async function sense($: Engine): Promise<string | undefined> {
+async function isProposalGone($: Engine, stored: Proposal): Promise<boolean> {
+  try {
+    const reading = await measure($)
+
+    const rows = await $.session.messages()
+
+    if (stored.isListed !== true && stored.callId !== undefined && holdsCall(rows, stored.callId)) {
+      await update($, proposal, held => (held === null ? held : { ...held, isListed: true }))
+    }
+
+    return isGone(stored, reading, rows)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The stored proposal, once it is sure that the conversation still holds its
+ * state. One whose state is gone is withdrawn, and the answer is null.
+ *
+ * A conversation loses a part of itself between turns only, so this is read
+ * where a turn starts or has ended, and not after every tool.
+ */
+async function liveProposal($: Engine): Promise<Proposal | null> {
+  const stored = await read($, proposal)
+
+  if (stored === null || !(await isProposalGone($, stored))) {
+    return stored
+  }
+
+  await withdraw($)
+
+  return null
+}
+
+/** The nudges start over: the next one the context reaches is given. */
+async function forgetNudge($: Engine): Promise<void> {
+  await update($, told, () => 'none')
+  await update($, toldAt, () => null)
+}
+
+/** Forgets a nudge that the conversation no longer holds, so that it can come again. */
+async function checkNudge($: Engine): Promise<void> {
+  const place = await read($, toldAt)
+
+  // A conversation loses a part of itself between turns only.
+  if (place === null || runningTurn !== undefined) {
+    return
+  }
+
+  try {
+    const reading = await measure($)
+
+    if (!hasGrown(place.tokens, reading) && isNudgeGone(place, reading, await $.session.messages())) {
+      await forgetNudge($)
+    }
+  } catch {
+    // What cannot be read takes no nudge back.
+  }
+}
+
+/**
+ * True when nobody is at a prompt: a `-p` run, or an SDK host that draws
+ * nothing. There a turn that ends can end the run, and no line can be offered.
+ */
+async function isAlone($: Engine): Promise<boolean> {
+  if (isInteractive) {
+    return false
+  }
+
+  try {
+    return (await $.session.surfaces()).length === 0
+  } catch {
+    return true
+  }
+}
+
+/** The context against the nudges. */
+type Fill = {
+  reading: Gauge
+  /** The nudge it has reached. */
+  level: Told
+  /** The strongest nudge that can still hold. */
+  standing: Told
+  /** False when settings could not be read: where the nudges are is then a guess. */
+  isWhole: boolean
+}
+
+/** Reads the context against the nudges; null until the live window has had a response. */
+async function fillNow($: Engine): Promise<Fill | null> {
+  const reading = await measure($)
+
+  if (reading === null) {
+    return null
+  }
+
+  const { settings, isWhole } = await settingsHere($)
+  const thresholds = thresholdsOf(reading.limit, settings)
+
+  return { reading, level: levelOf(reading.tokens, thresholds), standing: standingOf(reading, thresholds), isWhole }
+}
+
+/** What brings a note to the model: a tool call's result, or a prompt. */
+type Carrier = Omit<NudgePlace, 'tokens'>
+
+/**
+ * Reads the fill and answers the note for the model: when it has reached a
+ * nudge the model has not had yet, or when a nudge it has had no longer holds.
+ * `carrier` is what will bring the note to the model. Of several calls at once,
+ * one reads.
+ */
+async function sense($: Engine, carrier: Carrier): Promise<string | undefined> {
   const now = Date.now()
 
   if (senseStartedAt !== undefined && now - senseStartedAt < SENSE_STALE_MS) {
@@ -495,34 +708,88 @@ async function sense($: Engine): Promise<string | undefined> {
   senseStartedAt = now
 
   try {
-    const reading = await measure($)
+    const before = await read($, told)
+    let fill = await fillNow($)
 
-    if (reading === null) {
+    // A nudge names the limit, which can have moved since it was last read.
+    if (fill !== null && isStronger(fill.level, before)) {
+      limitCache = undefined
+      fill = await fillNow($)
+    }
+
+    if (fill === null) {
       await show($, null)
 
       return undefined
     }
 
-    const stored = await proposalFor($, reading)
-    const before = await read($, told)
-    const thresholds = thresholdsOf(reading.limit, await settingsNow($))
-    const level = levelOf(reading.tokens, thresholds)
-    let note: string | undefined
-
-    if (level !== 'none' && isStronger(level, before)) {
-      await update($, told, () => level)
-      note = nudgeText(level, reading, stored !== null)
-      $.ui.toast(toastText(level, reading), { timeoutMs: LONG_TOAST_MS })
-    } else if (before !== 'none' && hasShrunk(reading, thresholds)) {
-      await update($, told, () => 'none')
-    }
-
-    await show($, reading)
+    const note = await noteFor($, fill, before, carrier)
+    await show($, fill.reading)
 
     return note
   } finally {
     senseStartedAt = undefined
   }
+}
+
+/**
+ * Gives a nudge that the context has reached, or takes back one that no longer
+ * holds, and answers what the model reads about it. `before` is the strongest
+ * nudge it has had.
+ */
+async function noteFor(
+  $: Engine,
+  fill: Fill,
+  before: Told,
+  carrier: Carrier,
+): Promise<string | undefined> {
+  const { reading, level, standing, isWhole } = fill
+  const stored = await read($, proposal)
+
+  if (level !== 'none' && isStronger(level, before)) {
+    await update($, told, () => level)
+    await update($, toldAt, () => ({ tokens: reading.tokens, ...carrier }))
+
+    if (await isAlone($)) {
+      // With auto-compaction off no compaction comes that instructions could steer.
+      return reading.isAutoCompact === false ? undefined : aloneNudgeText(reading, stored !== null)
+    }
+
+    $.ui.toast(toastText(level, reading), { timeoutMs: LONG_TOAST_MS })
+
+    return nudgeText(level, reading, stored !== null)
+  }
+
+  // Settings that could not be read say nothing about where the nudges are.
+  if (!isWhole) {
+    return undefined
+  }
+
+  const holding = isStronger(before, standing) ? standing : before
+
+  // No nudge holds: the context shrank, or its limit grew. No compaction is due,
+  // so a proposal that nobody asked for goes.
+  if (holding === 'none' && stored !== null && stored.isAsked !== true) {
+    await withdraw($)
+  }
+
+  if (!isStronger(before, standing)) {
+    return undefined
+  }
+
+  // The nudge that the model had is still in the conversation, so it is told what holds now.
+  await update($, told, () => standing)
+
+  if (standing === 'none') {
+    await update($, toldAt, () => null)
+
+    // The person asked for a compaction: that no nudge holds is beside the point.
+    return isAskedTurn ? undefined : NUDGE_IS_OFF
+  }
+
+  await update($, toldAt, () => ({ tokens: reading.tokens, ...carrier }))
+
+  return (await isAlone($)) ? undefined : nudgeText(standing, reading, stored !== null)
 }
 
 /**
@@ -584,14 +851,25 @@ async function senseSubagent($: Engine, id: string): Promise<string | undefined>
     const held = (await read($, subagents))[id]
     const asked = (held?.asked ?? 0) + 1
 
-    // It has answered, or it was asked often enough.
-    if ((held !== undefined && held.proposal !== null) || asked > MAX_SUBAGENT_ASKS) {
+    // It has answered.
+    if (held !== undefined && held.proposal !== null) {
       return undefined
     }
 
     const reading = await measureSubagent($, id)
 
-    if (reading === undefined || reading.tokens < subagentThresholdOf(reading.limit)) {
+    if (reading === undefined) {
+      return undefined
+    }
+
+    const threshold = subagentThresholdOf(reading.limit)
+
+    // Far under the request again, as after its limit grew: the next one is a new request.
+    if (reading.tokens < threshold - marginOf(reading.limit)) {
+      await forgetSubagent($, id)
+    }
+
+    if (reading.tokens < threshold || asked > MAX_SUBAGENT_ASKS) {
       return undefined
     }
 
@@ -604,17 +882,6 @@ async function senseSubagent($: Engine, id: string): Promise<string | undefined>
   }
 }
 
-/** Stores the compaction a subagent proposed, for the compaction that comes. */
-async function storeForSubagent($: Engine, id: string, instructions: string): Promise<void> {
-  // A reading that fails holds no proposal back: its age is then unknown.
-  const reading = await measureSubagent($, id).catch(() => undefined)
-  const tokens = reading?.tokens ?? null
-  await update($, subagents, all => ({
-    ...all,
-    [id]: { proposal: { instructions, tokens }, asked: all[id]?.asked ?? 0 },
-  }))
-}
-
 /** Forgets a subagent: it was compacted, or its run has ended. */
 async function forgetSubagent($: Engine, id: string): Promise<void> {
   if ((await read($, subagents))[id] !== undefined) {
@@ -624,14 +891,20 @@ async function forgetSubagent($: Engine, id: string): Promise<void> {
   }
 }
 
-async function notesAtPrompt($: Engine): Promise<string[]> {
+async function notesAtPrompt($: Engine, prompt: string): Promise<string[]> {
   // The person is at the prompt and has seen the line of the start check.
   await endGreeting($)
-  const note = await sense($)
+  // The person can have changed the model or a setting since the last turn, or rewound.
+  limitCache = undefined
+  await liveProposal($)
+  await checkNudge($)
+  const note = await sense($, { prompt: prompt.slice(0, PROMPT_LENGTH) })
   const stored = await read($, proposal)
   const notes = note === undefined ? [] : [note]
 
-  if (stored !== null && stored.isHandedOver) {
+  // Only while an automatic compaction is near do fresh instructions pay for a
+  // new draft. Before that the person has the line they asked for.
+  if (stored !== null && isOffered(stored) && (await read($, told)) !== 'none') {
     notes.push(STALE_NOTE)
   }
 
@@ -640,27 +913,38 @@ async function notesAtPrompt($: Engine): Promise<string[]> {
 
 /** Forgets the nudges and the proposal: the context starts over. */
 async function reset($: Engine): Promise<void> {
-  await update($, told, () => 'none')
-  await update($, proposal, () => null)
-  await update($, isRowHidden, () => false)
+  isAskedTurn = false
+  await forgetNudge($)
+  await withdraw($)
   await show($, null)
 }
 
-/** Compacts with the stored instructions, then tells the session to go on. */
+/**
+ * Compacts with the stored instructions, then tells the session to go on. The
+ * mod's own compaction does not pass the mod's own hook, so what the hook would
+ * do is done here: the plan before it, and the reset after it.
+ */
 async function compactUnattended($: Engine): Promise<void> {
-  const stored = await read($, proposal)
-
-  if (stored === null) {
-    return
-  }
-
+  const { instructions } = await planCompaction($, '')
   let outcome
+  await update($, isCompacting, () => true)
 
   try {
-    outcome = await $.session.compact({ instructions: stored.instructions })
-  } catch {
-    // A new turn is running. The proposal stays, and its end tries again.
-    return
+    outcome = await $.session.compact({ instructions })
+  } catch (error) {
+    // A new turn is running, and its end tries again.
+    if (runningTurn !== undefined) {
+      return
+    }
+
+    // After a failure the end of the next turn tries again. After a cancel it is the person's to start.
+    if (isCancelled(messageOf(error))) {
+      await decline($)
+    }
+
+    return offerWithToast($, false)
+  } finally {
+    await update($, isCompacting, () => false)
   }
 
   if (outcome.skip !== undefined) {
@@ -673,42 +957,166 @@ async function compactUnattended($: Engine): Promise<void> {
   await $.prompt.submit({ text: RESUME_PROMPT })
 }
 
-/** At the end of a main-conversation turn: offer the proposal, once. */
-async function handOver($: Engine, hasAnswered: boolean): Promise<void> {
-  await refresh($)
+/** Why a turn of the main conversation ended. */
+type TurnEnd = TurnCompleteInput['reason']
+
+/**
+ * Hands the proposal over once the session is at rest: when nothing has started
+ * for a moment. A turn or a compaction that starts puts it off to its own end.
+ */
+async function handOverAtRest($: Engine, end: TurnEnd): Promise<void> {
+  const stored = await read($, proposal)
+  handOverSerial += 1
+  const serial = handOverSerial
+
+  if (stored !== null) {
+    $.clock.after(REST_MS, () => {
+      if (serial === handOverSerial && runningTurn === undefined) {
+        void guarded($, 'the hand-over', () => handOver($, end))
+      }
+    })
+  }
+}
+
+/** Hands the proposal over: once to the person, or with `unattended` on to a compaction. */
+async function handOver($: Engine, end: TurnEnd): Promise<void> {
+  const { isUnattended } = await settingsNow($)
+  const stored = (await read($, isCompacting)) || (await isAlone($)) ? null : await liveProposal($)
+
+  if (stored === null || !isToHandOver(stored, isUnattended)) {
+    return
+  }
+
+  if (isUnattended && end === 'answer') {
+    return compactUnattended($)
+  }
+
+  if (isOffered(stored)) {
+    return
+  }
+
+  // Who stops a turn is about to type: the box stays theirs.
+  return offerWithToast($, end !== 'aborted')
+}
+
+/** The person cancelled the proposal's compaction: with `unattended` on it does not come by itself. */
+async function decline($: Engine): Promise<void> {
+  await update($, proposal, held => (held === null ? held : { ...held, isDeclined: true }))
+}
+
+/** Offers the stored proposal, and says so in a toast. */
+async function offerWithToast($: Engine, mayFill: boolean): Promise<void> {
   const stored = await read($, proposal)
 
-  if (stored === null || stored.isHandedOver) {
-    return
+  if (stored !== null) {
+    const isFilled = await offer($, stored.instructions, mayFill)
+    $.ui.toast(offeredText(isFilled), { timeoutMs: LONG_TOAST_MS })
   }
-
-  if ((await settingsNow($)).isUnattended && hasAnswered) {
-    $.clock.after(UNATTENDED_DELAY_MS, () => {
-      void guarded($, 'the unattended compaction', () => compactUnattended($))
-    })
-
-    return
-  }
-
-  const isFilled = await offer($, stored.instructions)
-  $.ui.toast(offeredText(isFilled), { timeoutMs: LONG_TOAST_MS })
 }
 
 /**
  * Offers the stored proposal to the person: puts its /compact line in the
  * prompt box, and shows the row above the prompt. True when the box was
  * filled; a draft the person is typing stays, and /compact alone then uses the
- * instructions.
+ * instructions. With `mayFill` false the box is left alone.
  */
-async function offer($: Engine, instructions: string): Promise<boolean> {
-  const box = await $.prompt.read()
-  const isFilled =
-    box.text.trim() === '' && (await $.prompt.fill({ text: compactLine(instructions) })).isFilled
+async function offer($: Engine, instructions: string, mayFill = true): Promise<boolean> {
+  const { text } = await $.prompt.read()
+  const isFree = text.trim() === '' || (await holdsLine($))
+  const isFilled = mayFill && isFree && (await fillLine($, instructions))
+  const offeredAt = await read($, told)
 
-  await update($, proposal, held => (held === null ? held : { ...held, isHandedOver: true }))
+  await update($, proposal, held => (held === null ? held : { ...held, offeredAt }))
   await update($, isRowHidden, () => false)
 
   return isFilled
+}
+
+/** What the main conversation's call of the mod's tool gives. */
+type ProposeCall = { instructions: string; isRequestedByUser: boolean; callId: string | undefined }
+
+/**
+ * Stores the compaction that the main conversation proposes, and answers what
+ * the model reads. Refused when nothing calls for a compaction.
+ */
+async function propose($: Engine, call: ProposeCall): Promise<{ result: string } | { deny: string }> {
+  const reading = await measure($)
+  const held = await liveProposal($)
+  const settings = await settingsNow($)
+  const nudged = await read($, told)
+  const hasAsked = call.isRequestedByUser || isAskedTurn
+  const level =
+    reading === null ? 'none' : levelOf(reading.tokens, thresholdsOf(reading.limit, settings))
+
+  if (!isDue({ level, told: nudged, isAsked: hasAsked, hasProposal: held !== null })) {
+    return { deny: notDueText(reading) }
+  }
+
+  const { instructions, callId } = call
+  const refusal = refusalOf(instructions)
+
+  if (refusal !== undefined) {
+    return { deny: refusal }
+  }
+
+  // With nobody at the prompt a renewed proposal compacts at the end of the turn, as a first one does.
+  const isRenewed = !settings.isUnattended && isRenewal(held, nudged, hasAsked)
+  const stored: Proposal = {
+    instructions,
+    tokens: reading?.tokens ?? null,
+    offeredAt: isRenewed ? (held?.offeredAt ?? null) : null,
+    isAsked: hasAsked || held?.isAsked === true,
+    ...(callId === undefined ? {} : { callId }),
+  }
+  await update($, proposal, () => stored)
+
+  // A line that waits in the prompt box is the proposal's: it changes with it.
+  if (await holdsLine($)) {
+    await fillLine($, instructions)
+  }
+
+  // What is still running and may report later: the model is told, so
+  // that its instructions can cover it. A list that fails holds nothing back.
+  const agents = await guarded($, 'the agent list', () => $.agent.list())
+  const running = runningOf(agents ?? [], [...tasks.values()])
+  await show($, reading)
+
+  if (await isAlone($)) {
+    return { result: aloneStoredText(reading, running, hasAsked) }
+  }
+
+  return { result: isRenewed ? renewedText(reading, running) : storedText(reading, settings.isUnattended, running) }
+}
+
+/** Stores the compaction that a subagent proposes. Refused when the mod has not asked and none is near. */
+async function proposeForSubagent(
+  $: Engine,
+  id: string,
+  instructions: string,
+): Promise<{ result: string } | { deny: string }> {
+  // A reading that fails holds no proposal back once the subagent was asked: its age is then unknown.
+  const reading = await measureSubagent($, id).catch(() => undefined)
+  const wasAsked = ((await read($, subagents))[id]?.asked ?? 0) > 0
+  const isNear = reading !== undefined && reading.tokens >= subagentThresholdOf(reading.limit)
+
+  // An early proposal would be taken for the answer to the request that comes later, and then be old.
+  if (!wasAsked && !isNear) {
+    return { deny: SUBAGENT_NOT_DUE }
+  }
+
+  const refusal = refusalOf(instructions)
+
+  if (refusal !== undefined) {
+    return { deny: refusal }
+  }
+
+  const tokens = reading?.tokens ?? null
+  await update($, subagents, all => ({
+    ...all,
+    [id]: { proposal: { instructions, tokens }, asked: all[id]?.asked ?? 0 },
+  }))
+
+  return { result: SUBAGENT_STORED }
 }
 
 /**
@@ -724,13 +1132,15 @@ async function offer($: Engine, instructions: string): Promise<boolean> {
  * the mod's health is untouched: nothing failed.
  */
 async function compactNow($: Engine): Promise<string> {
-  const reading = await measure($)
   // A proposal whose state is gone is never offered: Claude is asked afresh.
   // It goes before the status line is drawn, so that the line does not offer it.
-  const stored = await proposalFor($, reading)
+  const stored = await liveProposal($)
+  const reading = await measure($)
   await show($, reading)
 
   if (stored !== null && ageOf(stored, reading) < STALE_TOKENS) {
+    // The person asked for it now, whatever had asked for it before.
+    await update($, proposal, held => (held === null ? held : { ...held, isAsked: true }))
     const isFilled = await offer($, stored.instructions)
 
     return offeredText(isFilled)
@@ -755,6 +1165,49 @@ async function compactNow($: Engine): Promise<string> {
   }
 
   return askedText((await settingsNow($)).isUnattended)
+}
+
+/** What a compaction is told. */
+type Plan = {
+  instructions: string
+  /** True for the mod's own line with no proposal behind it: a person's /compact with it does not run. */
+  isSpent: boolean
+}
+
+/**
+ * What a compaction of the main conversation is told, given what was typed
+ * after /compact. The stored instructions apply when nothing was typed, and
+ * when the typed ones are the line the mod last filled in, also when the
+ * proposal was renewed since. The person's own words stay as they are.
+ *
+ * Every summary is told that the mod's notes are over. The mod cannot tell
+ * whether the conversation holds one: it can come from before a resume.
+ */
+async function planCompaction($: Engine, typed: string): Promise<Plan> {
+  const stored = await liveProposal($)
+  const isOurs = isFilledLine(typed, await read($, filledLine))
+  const isStored = stored !== null && (typed === '' || isOurs || typed === stored.instructions)
+  const instructions = isStored ? instructionsFor(stored, await measure($)) : typed
+
+  return { instructions: withNotesSpent(instructions), isSpent: stored === null && isOurs }
+}
+
+/** The same for a subagent, whose own proposal applies when the compaction comes without instructions. */
+async function planSubagentCompaction($: Engine, id: string, typed: string): Promise<Plan | undefined> {
+  const held = (await read($, subagents))[id]
+
+  if (held === undefined) {
+    return undefined
+  }
+
+  if (held.proposal === null || typed !== '') {
+    return { instructions: withNotesSpent(typed), isSpent: false }
+  }
+
+  // A reading that fails holds no instructions back: their age is then unknown.
+  const reading = await measureSubagent($, id).catch(() => undefined)
+
+  return { instructions: withNotesSpent(instructionsFor(held.proposal, reading ?? null)), isSpent: false }
 }
 
 /**
@@ -813,6 +1266,7 @@ async function tellAboutUpdates($: Engine): Promise<void> {
 
 /** The report, after the same readings as at the start. */
 async function report($: Engine): Promise<string> {
+  await liveProposal($)
   const { reading, limit, isAutoCompact } = await inspect($)
   await show($, reading)
   const { settings, project, layers } = await settingsHere($)
@@ -828,7 +1282,7 @@ async function report($: Engine): Promise<string> {
     layers,
     engineVersion,
     updates: await updatesNow($),
-    lastError,
+    lastError: lastError(),
   })
 }
 
@@ -911,6 +1365,7 @@ async function changeFromPane(
 
   try {
     outcome = await applyChange($, here, request)
+    errors.delete('the settings pane')
   } catch (error) {
     reportFailure($, 'the settings pane', error)
     outcome = { text: notSavedText(messageOf(error)), isRefused: true }
@@ -953,7 +1408,10 @@ export const register: Register = on => {
   // the green line shows only when every one answered.
   on('session.start', async ($, e, next) => {
     await guarded($, 'session.start', async () => {
+      isInteractive = e.isInteractive
       await update($, greeting, () => null)
+      // A reload in the middle of a compaction leaves nobody to end it.
+      await update($, isCompacting, () => false)
       // First of all: on a Claude Code that is too old, nothing below is sure
       // to work, and the mod must not half-run.
       await checkFloor($)
@@ -983,6 +1441,7 @@ export const register: Register = on => {
           type: 'object',
           properties: {
             instructions: { type: 'string', description: INSTRUCTIONS_DESCRIPTION },
+            [ASKED_INPUT]: { type: 'boolean', description: ASKED_DESCRIPTION },
           },
           required: ['instructions'],
         },
@@ -990,7 +1449,7 @@ export const register: Register = on => {
       const { reading, limit, isAutoCompact } = await inspect($)
       await show($, reading)
 
-      if (e.isInteractive && lastError === undefined) {
+      if (e.isInteractive && lastError() === undefined) {
         const thresholds = thresholdsOf(limit, await settingsNow($))
         await greet($, greetingText(limit, isAutoCompact, thresholds))
         await tellAboutUpdates($)
@@ -1019,8 +1478,8 @@ export const register: Register = on => {
 
     const note = await guarded(
       $,
-      'tool.call',
-      () => (agentId === undefined ? sense($) : senseSubagent($, agentId)),
+      agentId === undefined ? 'tool.call' : "a subagent's tool.call",
+      () => (agentId === undefined ? sense($, { callId: e.tool_use_id }) : senseSubagent($, agentId)),
       next.signal,
     )
 
@@ -1036,39 +1495,17 @@ export const register: Register = on => {
       return { deny: SUBAGENTS_OFF }
     }
 
-    const input = e as unknown as { instructions?: unknown }
+    const input = e as unknown as { instructions?: unknown; tool_use_id?: string } & Record<string, unknown>
     const instructions = cleanInstructions(input.instructions)
-    const refusal = refusalOf(instructions)
-
-    if (refusal !== undefined) {
-      return { deny: refusal }
-    }
-
-    if (agentId !== undefined) {
-      try {
-        await storeForSubagent($, agentId, instructions)
-
-        return { result: SUBAGENT_STORED }
-      } catch (error) {
-        return { deny: `compact-warning could not store the proposal: ${messageOf(error)}` }
-      }
-    }
 
     try {
-      const reading = await measure($)
-      await update($, proposal, () => ({
-        instructions,
-        tokens: reading?.tokens ?? null,
-        isHandedOver: false,
-      }))
-      await update($, isRowHidden, () => false)
-      // What is still running and may report later: the model is told, so
-      // that its instructions can cover it. A list that fails holds nothing back.
-      const agents = await guarded($, 'the agent list', () => $.agent.list())
-      const running = runningOf(agents ?? [], [...tasks.values()])
-      await show($, reading)
-
-      return { result: storedText(reading, (await settingsNow($)).isUnattended, running) }
+      return agentId === undefined
+        ? await propose($, {
+            instructions,
+            isRequestedByUser: input[ASKED_INPUT] === true,
+            callId: input.tool_use_id,
+          })
+        : await proposeForSubagent($, agentId, instructions)
     } catch (error) {
       return { deny: `compact-warning could not store the proposal: ${messageOf(error)}` }
     }
@@ -1094,7 +1531,7 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const notes = await guarded($, 'prompt.submit', () => notesAtPrompt($), next.signal)
+    const notes = await guarded($, 'prompt.submit', () => notesAtPrompt($, e.text), next.signal)
 
     return notes === undefined || notes.length === 0
       ? next(e)
@@ -1121,19 +1558,38 @@ export const register: Register = on => {
       : { suggestions: [...given.suggestions, ...mine] }
   })
 
-  on('turn.complete', async ($, e, next) => {
-    const done = await next(e)
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) {
+      runningTurn = e.turnId
+      isAskedTurn = isNowTurn(e.text)
+    }
 
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
     const { agentId } = e
+
+    // The next turn can have started before this one's end is heard.
+    if (runningTurn === e.turnId) {
+      runningTurn = undefined
+    }
+
+    const done = await next(e)
 
     if (!isOff) {
       // A subagent's run is over with its turn: what the mod held for it goes.
       await guarded(
         $,
         'turn.complete',
-        () => (agentId === undefined ? handOver($, e.reason === 'answer') : forgetSubagent($, agentId)),
+        () => (agentId === undefined ? handOverAtRest($, e.reason) : forgetSubagent($, agentId)),
         next.signal,
       )
+
+      // On its own: a reading that fails holds no hand-over back.
+      if (agentId === undefined) {
+        await guarded($, 'the reading at the turn end', () => refresh($), next.signal)
+      }
     }
 
     return done
@@ -1157,47 +1613,80 @@ export const register: Register = on => {
       return { skip: PRECOMPUTE_SKIP }
     }
 
-    // The stored instructions apply when none were typed, and when the typed
-    // ones are the line the mod filled in. Once the conversation has moved on
-    // since they were written, the summary is told so.
-    const instructions = await guarded($, 'session.compact', async () => {
-      const typed = (e.instructions ?? '').trim()
+    const typed = (e.instructions ?? '').trim()
+    const plan = await guarded($, 'session.compact', () =>
+      agentId === undefined ? planCompaction($, typed) : planSubagentCompaction($, agentId, typed),
+    )
 
-      if (agentId !== undefined) {
-        const held = (await read($, subagents))[agentId]?.proposal ?? null
-
-        if (held === null || typed !== '') {
-          return undefined
-        }
-
-        // A reading that fails holds no instructions back: their age is then unknown.
-        const reading = await measureSubagent($, agentId).catch(() => undefined)
-
-        return instructionsFor(held, reading ?? null)
-      }
-
-      const stored = await read($, proposal)
-
-      if (stored === null || (typed !== '' && typed !== stored.instructions)) {
-        return undefined
-      }
-
-      return instructionsFor(stored, await measure($))
-    })
-    const outcome = await next(instructions === undefined ? e : { ...e, instructions })
-
-    if (outcome.skip === undefined) {
-      await guarded($, 'session.compact', () =>
-        agentId === undefined ? reset($) : forgetSubagent($, agentId),
-      )
+    // Only the person's /compact can hold a line that is used up. An automatic compaction always runs.
+    if (plan?.isSpent === true && e.trigger === 'manual') {
+      return { skip: LINE_IS_SPENT }
     }
 
-    return outcome
+    const planned = plan === undefined ? e : { ...e, instructions: plan.instructions }
+
+    if (agentId !== undefined) {
+      const done = await next(planned)
+
+      if (done.skip === undefined) {
+        await guarded($, 'session.compact', () => forgetSubagent($, agentId))
+      }
+
+      return done
+    }
+
+    let isDone = false
+    // The offer is taken, or overtaken: the row and the status line go while the compaction runs.
+    await guarded($, 'session.compact', async () => {
+      await update($, isCompacting, () => true)
+      await refresh($)
+    })
+
+    try {
+      const outcome = await next(planned)
+      isDone = outcome.skip === undefined
+
+      return outcome
+    } catch (error) {
+      if (isCancelled(messageOf(error))) {
+        await guarded($, 'session.compact', () => decline($))
+      }
+
+      throw error
+    } finally {
+      await guarded($, 'session.compact', async () => {
+        await update($, isCompacting, () => false)
+
+        if (isDone) {
+          return reset($)
+        }
+
+        // A compaction that was cancelled, failed or skipped leaves the proposal. It
+        // can have put off a hand-over, and who cancelled it is about to type.
+        await handOverAtRest($, 'aborted')
+        await refresh($)
+      })
+    }
   })
 
+  // The process goes on with another conversation after a /clear and a /resume.
   on('session.end', async ($, e, next) => {
-    if (!isOff && e.reason === 'clear') {
+    if (!isOff && (e.reason === 'clear' || e.reason === 'resume')) {
       await guarded($, 'session.end', () => reset($))
+    }
+
+    return next(e)
+  })
+
+  // A rewind puts the rewound message in the prompt box, and tells a mod no
+  // more than that. What is shown then follows the conversation at once.
+  on('prompt.change', async ($, e, next) => {
+    if (!isOff && e.origin.kind === 'engine') {
+      await guarded($, 'prompt.change', async () => {
+        await liveProposal($)
+        await checkNudge($)
+        await refresh($)
+      })
     }
 
     return next(e)
@@ -1218,6 +1707,7 @@ export const register: Register = on => {
     const text = await guarded($, 'the command', async () => {
       // After a /cd the session is in another project: read its settings afresh.
       settingsCache = undefined
+      errors.delete('the command')
       await checkFloor($)
 
       if (isOff) {
@@ -1245,6 +1735,8 @@ export const register: Register = on => {
         case 'set':
         case 'reset': {
           const outcome = await applyChange($, here, request)
+          // An open pane draws the new values. What it last said was about older ones.
+          await update($, settingsPane, now => ({ ...now, result: null }))
 
           return outcome.isRefused
             ? `${outcome.text}\n\n${helpText(settings)}`
@@ -1257,7 +1749,7 @@ export const register: Register = on => {
       }
     })
 
-    return { text: text ?? `Health: needs attention, error in ${lastError ?? 'the command'}` }
+    return { text: text ?? `Health: needs attention, error in ${lastError() ?? 'the command'}` }
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -1266,10 +1758,11 @@ export const register: Register = on => {
     }
 
     const stored = await read($, proposal)
-    const isOffered = stored !== null && stored.isHandedOver && !(await read($, isRowHidden))
+    const isHidden = (await read($, isRowHidden)) || (await read($, isCompacting))
+    const isShown = stored !== null && isOffered(stored) && !isHidden
 
     // No proposal waits: the row is free for the line of the start check.
-    if (!isOffered) {
+    if (!isShown) {
       const hello = await read($, greeting)
 
       if (hello === null || Date.now() >= hello.until) {
@@ -1303,11 +1796,10 @@ export const register: Register = on => {
             key="fill"
             label="Fill prompt"
             onPress={async () => {
-              const held = await read($, proposal)
+              const held = await liveProposal($)
 
-              if (held !== null) {
-                await $.prompt.fill({ text: compactLine(held.instructions) })
-              }
+              // It can have gone since the row was drawn: then the status line goes too.
+              await (held === null ? refresh($) : fillLine($, held.instructions))
             }}
           />
           <Button
@@ -1329,11 +1821,11 @@ export const register: Register = on => {
   // goes under its field. A failure draws one line that names it.
   on('ui.render', { component: 'Pane', requestId: SETTINGS_PANE }, async ($, e) => {
     const { Box, Button, Input, Select, Text } = $.ui.resolve(e)
-    const drawn = await guarded($, 'the settings pane', async () => {
+    const drawn = await guarded($, 'drawing the settings pane', async () => {
       const held = await read($, settingsPane)
       const { settings, project, layers } = await settingsHere($)
       const scope = scopeIn(held.scope, project !== undefined)
-      const machine = settingsOf(await storedAt($, SETTINGS_KEY))
+      const machine = settingsOf(await storedAt($, SETTINGS_KEY, () => undefined))
       const own = layers.find(layer => layer.folder === project)?.stored ?? {}
       const rows = scope === 'project' ? paneRowsOf(settings, own) : paneRowsOf(machine, undefined)
       const isBeside = isNoteBeside(e.props.bodyColumns, rows)
@@ -1342,7 +1834,7 @@ export const register: Register = on => {
       // A result shows only where it was made: not for the machine after a project's change.
       const result = held.result !== null && isSamePlace(held.result.place, place) ? held.result : null
       const change = (row: string, words: string, typed: string | null) =>
-        guarded($, 'the settings pane', () => changeFromPane($, place, row, words, typed))
+        guarded($, 'a change in the settings pane', () => changeFromPane($, place, row, words, typed))
       // A new scope clears the result: it was a change to the other one.
       const choose = (picked: string) => {
         const chosen: Scope = picked === 'project' ? 'project' : 'machine'
@@ -1397,6 +1889,6 @@ export const register: Register = on => {
       )
     })
 
-    return drawn ?? <Text color="warning">{errorToast(lastError ?? 'the settings pane')}</Text>
+    return drawn ?? <Text color="warning">{errorToast(lastError() ?? 'the settings pane')}</Text>
   })
 }

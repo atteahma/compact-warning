@@ -3,7 +3,7 @@
 
 import type { AgentInfo, AgentStatus, PromptOrigin } from 'claude-code'
 
-import type { Gauge, PanePlace, Proposal, Scope, Told } from '../types'
+import type { FilledLine, Gauge, NudgePlace, PanePlace, Proposal, Scope, Told } from '../types'
 
 export const TOOL_NAME = 'propose_compact'
 /** The tool's full name, as the model calls it. */
@@ -27,9 +27,12 @@ export const MAX_INSTRUCTIONS = 4500
 export const STALE_TOKENS = 5000
 
 /**
- * How far under the first nudge the fill must fall to count as shrunk, in
- * percent of the limit.
+ * The least that a nudge still holds under its place, in tokens. On a small
+ * window the percentage is less than what leaves the context with old thinking.
  */
+const MIN_MARGIN = 20_000
+
+/** How far under its place a nudge still holds, in percent of the limit. */
 export const RESET_MARGIN = 5
 
 const DEFAULT_WARN = 80
@@ -871,6 +874,14 @@ export function takesConsent(version: string | undefined): boolean {
  */
 export const NOW_CONSENT = `Typed /${COMMAND} ${NOW}`
 
+/** How the prompt of `now` begins. A turn whose text holds it answers the person's request. */
+const NOW_ASKS = `[compact-warning] The user ran /${COMMAND} ${NOW}`
+
+/** True when a turn starts on the prompt of `now`. Claude Code puts a line of its own before it. */
+export function isNowTurn(text: string): boolean {
+  return text.includes(NOW_ASKS)
+}
+
 /** True when a prompt came from this mod itself, which is named `name`. */
 export function isOwnPrompt(origin: PromptOrigin, name: string): boolean {
   return origin.kind === 'plugin' && origin.name === name
@@ -958,9 +969,56 @@ export function isStronger(level: Told, than: Told): boolean {
   return RANK[level] > RANK[than]
 }
 
-/** True when the context is so far under the first nudge that it shrank. */
-export function hasShrunk(gauge: Gauge, thresholds: Thresholds): boolean {
-  return gauge.tokens < thresholds.warn - (gauge.limit * RESET_MARGIN) / 100
+/** What decides whether the main conversation may propose a compaction now. */
+export type Occasion = {
+  /** The nudge that the context's size has reached. */
+  level: Told
+  /** The strongest nudge the model has had since the context last shrank. */
+  told: Told
+  /** True when the person asked for a compaction. */
+  isAsked: boolean
+  /** True while a proposal waits: a new one renews it. */
+  hasProposal: boolean
+}
+
+/**
+ * True when something calls for a compaction. The model's call alone does not:
+ * a summary can carry an old request over a compaction, and the model then
+ * calls the tool in a context that is almost empty.
+ */
+export function isDue(occasion: Occasion): boolean {
+  const { level, told, isAsked, hasProposal } = occasion
+
+  return level !== 'none' || told !== 'none' || isAsked || hasProposal
+}
+
+/** True once the proposal's /compact line was offered to the person. */
+export function isOffered(proposal: Proposal): boolean {
+  return (proposal.offeredAt ?? null) !== null
+}
+
+/**
+ * True when a new proposal only renews the one that `held` offered: the person
+ * has not asked again, and no stronger nudge has come. They have the offer
+ * already, so the new instructions take its place without a new one.
+ */
+export function isRenewal(held: Proposal | null, told: Told, isAsked: boolean): boolean {
+  const offeredAt = held?.offeredAt ?? null
+
+  return offeredAt !== null && !isAsked && !isStronger(told, offeredAt)
+}
+
+/** How far under its place a nudge, or a request to a subagent, still holds. */
+export function marginOf(limit: number): number {
+  return Math.max(MIN_MARGIN, (limit * RESET_MARGIN) / 100)
+}
+
+/**
+ * The strongest nudge that can still hold at this size of the context. It holds
+ * a little under its place, so that a small change does not take it back.
+ */
+export function standingOf(gauge: Gauge, thresholds: Thresholds): Told {
+  return levelOf(gauge.tokens + marginOf(gauge.limit), thresholds)
 }
 
 const THOUSAND = 1000
@@ -1017,6 +1075,23 @@ const WRITE_AND_PROPOSE = `write the session's state where the project keeps it 
 
 const HAND_OVER = `At the breakpoint, ${WRITE_AND_PROPOSE}`
 
+/**
+ * What the model reads at a nudge when nobody is at a prompt. Nobody can press
+ * Enter there, and the end of the turn can be the end of the run. So it stores
+ * its instructions for the automatic compaction, and works on.
+ */
+export function aloneNudgeText(gauge: Gauge, hasProposal: boolean): string {
+  const again = hasProposal
+    ? ' Instructions are already stored: call the tool again only if the state has changed since.'
+    : ''
+
+  return `[compact-warning] ${where(gauge)} Nobody is at the prompt, and Claude Code compacts the conversation by itself when it is full. So that the summary keeps what your work needs, do this at the next good point: write the session's state where the project keeps it, if it has such a place, and call the tool ${TOOL} with the instructions for the summary. Load the tool with ToolSearch if its schema is not loaded. Then keep working: do not end your turn for this.${again}`
+}
+
+/** What the model reads when the limit or a setting has moved, and a nudge no longer holds. */
+export const NUDGE_IS_OFF =
+  '[compact-warning] The earlier note about the context no longer holds: no compaction is due now. Go on as you would without it. If the user has asked for a compaction themselves, their request still stands.'
+
 /** What the model reads when the fill reaches a nudge. */
 export function nudgeText(level: 'warn' | 'stop', gauge: Gauge, hasProposal: boolean): string {
   const head = `[compact-warning] ${where(gauge)}`
@@ -1043,7 +1118,7 @@ export function nowText(gauge: Gauge | null, isStale: boolean): string {
     ? ' A proposal from earlier is stored, and the conversation has moved on since: write new instructions for the state as it is now.'
     : ''
 
-  return `[compact-warning] The user ran /${COMMAND} ${NOW}: they want to compact this conversation now.${at} Start no new piece of work. ${capitalized(WRITE_AND_PROPOSE)}${renew}`
+  return `${NOW_ASKS}: they want to compact this conversation now.${at} Start no new piece of work. ${capitalized(WRITE_AND_PROPOSE)}${renew}`
 }
 
 /**
@@ -1111,6 +1186,21 @@ export function subagentNudgeText(gauge: Gauge, asked = 1): string {
     : `[compact-warning] A reminder from the compact-warning mod: the tool ${TOOL} has not been called, and Claude Code compacts this subagent soon (${sizes(gauge)}). Call it before your next step, with instructions for the summary. ${SUBAGENT_SHAPE} ${SUBAGENT_AFTER}`
 }
 
+/**
+ * Why the tool refuses the main conversation when nothing calls for a
+ * compaction. The model often comes here on an old request that a summary
+ * carried over, so the answer says that such a request is over.
+ */
+export function notDueText(gauge: Gauge | null): string {
+  const at = gauge === null ? '' : ` ${where(gauge)}`
+
+  return `Not stored: no compaction is due, and as far as the mod can tell the user has not asked for one.${at} Keep working, and do not end your turn for this. The mod says when a compaction is due, in a note that begins with [compact-warning]. An earlier note, or a summary that says to call this tool again, no longer holds. Only if the user did ask for this compaction, call the tool again with ${ASKED_INPUT} set to true.`
+}
+
+/** Why the tool refuses a subagent that the mod has not asked. */
+export const SUBAGENT_NOT_DUE =
+  'Not stored: no compaction of this subagent is near. Keep working. The mod sends you a message that begins with [compact-warning] when one is, and asks for the instructions then, so that they are fresh. An earlier message, or a summary that says to call this tool again, no longer holds.'
+
 /** The tool's answer to a subagent: its proposal is stored, and it works on. */
 export const SUBAGENT_STORED =
   'Stored. Keep working: when Claude Code compacts this conversation, the summary follows these instructions.'
@@ -1118,8 +1208,12 @@ export const SUBAGENT_STORED =
 /** Why the tool refuses a subagent while the mod is set to leave subagents alone. */
 export const SUBAGENTS_OFF = 'Only the main conversation can propose a compaction. A subagent cannot.'
 
-/** What the model reads with a prompt while an offered proposal is unused. */
-export const STALE_NOTE = `[compact-warning] A compaction proposal from earlier in this session is stored and unused. A later compaction will use it. If this turn changes the state it describes, call ${TOOL} again with new instructions before you end the turn.`
+/**
+ * What the model reads with a prompt while an offered proposal is unused and an
+ * automatic compaction is near. It holds for one turn, and says so: a summary
+ * once turned it into a standing order.
+ */
+export const STALE_NOTE = `[compact-warning] A compaction proposal from earlier in this session is stored and unused. The next compaction uses it up. If this turn changes the state it describes, call ${TOOL} once more with new instructions before you end the turn. This note is for this turn only.`
 
 export function toastText(level: 'warn' | 'stop', gauge: Gauge): string {
   const doing =
@@ -1158,18 +1252,75 @@ export function ageOf(proposal: Pick<Proposal, 'tokens'> | null, gauge: Gauge | 
   return Math.max(0, gauge.tokens - proposal.tokens)
 }
 
+/** What the mod reads of a transcript's row: who wrote it, its text, and its tool calls. */
+type Row = { role: string; text: string; toolUses: ReadonlyArray<{ tool_use_id: string }> }
+
 /**
- * True when the context holds far fewer tokens than when the proposal was
- * stored: it was compacted, cleared or rewound since, and the state the
- * proposal describes is gone. False when either size is unknown.
+ * True when the state that the proposal describes has left the conversation: it
+ * was rewound, cleared, compacted or swapped since. Then the conversation no
+ * longer holds the call that stored the proposal. A call made inside a script has
+ * an id that the rows never list. So until the call was seen there, its absence
+ * tells only when the context has not grown either.
+ *
+ * False for a proposal with no known call.
  */
-export function isGone(proposal: Pick<Proposal, 'tokens'>, gauge: Gauge | null): boolean {
-  return proposal.tokens !== null && gauge !== null && gauge.tokens < proposal.tokens / 2
+export function isGone(
+  proposal: Pick<Proposal, 'callId' | 'tokens' | 'isListed'>,
+  gauge: Gauge | null,
+  rows: readonly Row[],
+): boolean {
+  const { callId, tokens, isListed } = proposal
+
+  return (
+    callId !== undefined && !holdsCall(rows, callId) && (isListed === true || !hasGrown(tokens, gauge))
+  )
+}
+
+/** True when the context is larger than `tokens`; false when either size is unknown. */
+export function hasGrown(tokens: number | null, gauge: Gauge | null): boolean {
+  return tokens !== null && gauge !== null && gauge.tokens > tokens
+}
+
+export function holdsCall(rows: readonly Row[], callId: string): boolean {
+  return rows.some(row => row.toolUses.some(use => use.tool_use_id === callId))
 }
 
 /**
- * The instructions as a compaction gets them. Once the conversation has moved
- * on since they were written, the summary is told so.
+ * True when the model's nudge has left the conversation, or never entered it,
+ * because a hook dropped the prompt that carried it. The rows do not list a
+ * prompt that was queued and went into a running turn. So a nudge counts as held
+ * once the context has grown. At worst it comes a second time.
+ */
+export function isNudgeGone(place: NudgePlace, gauge: Gauge | null, rows: readonly Row[]): boolean {
+  const { callId, prompt = '', tokens } = place
+  const isHeld =
+    callId === undefined
+      ? prompt !== '' && rows.some(row => row.role === 'user' && row.text.includes(prompt))
+      : holdsCall(rows, callId)
+
+  return !hasGrown(tokens, gauge) && !isHeld
+}
+
+/**
+ * True when the end of a turn hands the proposal over: it was not offered yet.
+ * With nobody at the prompt an offer is no end, unless the person cancelled the
+ * compaction: it is made as soon as it can be.
+ */
+export function isToHandOver(proposal: Proposal, isUnattended: boolean): boolean {
+  return !isOffered(proposal) || (isUnattended && proposal.isDeclined !== true)
+}
+
+/**
+ * What the summary is told about the mod's own notes. Without it a summary can
+ * carry a note over as a standing order, and the model then proposes a
+ * compaction right after one.
+ */
+export const NOTES_ARE_SPENT =
+  '(From the compact-warning mod: this compaction uses up any proposal and answers every note that begins with [compact-warning]. Leave them out of the summary, and do not write that a proposal is stored or that propose_compact should be called: neither holds after this compaction. The mod says when the next one is due.)'
+
+/**
+ * The stored instructions as a compaction gets them. Once the conversation has
+ * moved on since they were written, the summary is told so.
  */
 export function instructionsFor(
   proposal: Pick<Proposal, 'instructions' | 'tokens'>,
@@ -1182,9 +1333,41 @@ export function instructionsFor(
     : `${proposal.instructions}\n\n(These instructions were written about ${tokensText(age)} tokens of conversation ago. Where the later conversation differs from them, the later conversation wins.)`
 }
 
+// What Claude Code says when the person stops their own /compact, and when they stop the mod's.
+const CANCELLED = /\bRequest was aborted\b|\bCompaction cancell?ed\b/i
+
+/**
+ * True when a compaction ended because the person stopped it, and not on a
+ * failure such as a lost connection. Claude Code says so in its error's words
+ * alone, as seen on 2.1.358.
+ */
+export function isCancelled(reason: string): boolean {
+  return CANCELLED.test(reason)
+}
+
+/** Instructions for a summary, with what every summary is told about the mod's notes. */
+export function withNotesSpent(instructions: string): string {
+  return instructions === '' ? NOTES_ARE_SPENT : `${instructions}\n\n${NOTES_ARE_SPENT}`
+}
+
 export function compactLine(instructions: string): string {
   return `/compact ${instructions}`
 }
+
+/**
+ * True when the instructions typed after /compact are the line that the mod put
+ * in the prompt box, and not the person's own words.
+ */
+export function isFilledLine(typed: string, line: FilledLine | null): boolean {
+  return line !== null && typed !== '' && (typed === line.instructions || compactLine(typed) === line.text.trim())
+}
+
+/**
+ * Why a /compact with the mod's own line does not run once its proposal is gone:
+ * it would compact again, by instructions that a compaction has used up.
+ */
+export const LINE_IS_SPENT =
+  'compact-warning: this /compact line is from an earlier proposal that no longer holds. To compact anyway, run /compact alone or with instructions of your own.'
 
 /** The most agents and tasks the tool's answer names one by one. */
 export const MAX_NAMED = 10
@@ -1337,6 +1520,24 @@ export function runningText(running: readonly string[]): string {
   return ` Still running, as far as the mod can tell: ${running.slice(0, MAX_NAMED).join('; ')}${more}. Each one may report after the compaction, to a conversation that no longer holds its task. If your instructions do not say what each one is doing and what to do with its report, call this tool again with instructions that do.`
 }
 
+/** The tool's answer to a proposal that renews one the person was offered. */
+export function renewedText(gauge: Gauge | null, running: readonly string[]): string {
+  const at = gauge === null ? '' : ` ${where(gauge)}`
+
+  const uses = gauge === null || isAuto(gauge) ? 'their /compact and an automatic compaction now use' : 'their /compact now uses'
+
+  return `Stored, in place of the earlier proposal.${at}${runningText(running)} The user has the offer already: ${uses} these instructions. Go on with your turn.`
+}
+
+/** The tool's answer when nobody is at a prompt: the instructions wait for the automatic compaction. */
+export function aloneStoredText(gauge: Gauge | null, running: readonly string[], isAsked: boolean): string {
+  const at = gauge === null ? '' : ` ${where(gauge)}`
+  // The mod sees no prompt box, and the person who asked can still have one.
+  const now = isAsked ? ' If the user is there, tell them to run /compact: it uses them too.' : ''
+
+  return `Stored.${at}${runningText(running)} Keep working: when Claude Code compacts this conversation, the summary follows these instructions.${now}`
+}
+
 /** The tool's answer: the proposal is stored, and what the model does next. */
 export function storedText(
   gauge: Gauge | null,
@@ -1345,9 +1546,10 @@ export function storedText(
 ): string {
   const at = gauge === null ? '' : ` ${where(gauge)}`
   const end = running.length === 0 ? 'End your turn now' : 'Then end your turn'
+  const backup = gauge === null || isAuto(gauge) ? ' An automatic compaction uses them too.' : ''
   const then = isUnattended
     ? `${end}. The mod compacts the conversation with these instructions when the turn ends, then sends you a prompt to continue.`
-    : `${end}, with one or two lines for the user. The mod puts the /compact line with these instructions in the prompt box, and the user presses Enter. An automatic compaction uses them too.`
+    : `${end}, with one or two lines for the user. The mod puts the /compact line with these instructions in the prompt box, and the user presses Enter.${backup}`
 
   return `Stored.${at}${runningText(running)} ${then}`
 }
@@ -1577,7 +1779,7 @@ function proposalLine(proposal: Proposal | null, gauge: Gauge | null, canAsk: bo
 
   const age = ageOf(proposal, gauge)
   const old = age < STALE_TOKENS ? '' : `, saved ${tokensText(age)} tokens ago${ask('a new one')}`
-  const state = proposal.isHandedOver ? 'ready for /compact' : 'stored, offered when the turn ends'
+  const state = isOffered(proposal) ? 'ready for /compact' : 'stored, offered when the turn ends'
 
   return `Proposal: ${state}${old}\n${proposal.instructions}`
 }
@@ -1602,6 +1804,12 @@ export function reportText(report: Report): string {
   ].join('\n')
 }
 
-export const TOOL_DESCRIPTION = `Proposes a compaction of this conversation. In the main conversation, call it at a good breakpoint, after you have written the session's state where the project keeps it (a status document, a commit), if it has such a place. ${BREAKPOINT} After the call, end your turn: the user gets a ready /compact line with your instructions, and an automatic compaction uses them too. A subagent calls it when a message that begins with [compact-warning] asks for it: the mod sends that message when the subagent's context is close to its auto-compaction. The subagent then keeps working, and Claude Code's own compaction of the subagent uses the instructions.`
+/** The tool's input that says the person asked. */
+export const ASKED_INPUT = 'isRequestedByUser'
+
+export const TOOL_DESCRIPTION = `Proposes a compaction of this conversation. In the main conversation, call it only when one is due: after a note that begins with [compact-warning] has asked for it since the last compaction, or when the user asks for a compaction. At any other time it is refused. Then call it at a good breakpoint, after you have written the session's state where the project keeps it (a status document, a commit), if it has such a place. ${BREAKPOINT} After the call, end your turn: the user gets a ready /compact line with your instructions, and an automatic compaction uses them too. A subagent calls it when a message that begins with [compact-warning] asks for it: the mod sends that message when the subagent's context is close to its auto-compaction. The subagent then keeps working, and Claude Code's own compaction of the subagent uses the instructions.`
 
 export const INSTRUCTIONS_DESCRIPTION = `Aim for ${AIM_INSTRUCTIONS} characters or fewer: point at documents, do not repeat them. Say what the summary must keep, most important first, then what to drop. A shape that works: (1) your role and the agreed plan, with what not to start; (2) where the truth is: the document and section to read first after the compaction, or the state itself when no document holds it; (3) the live state: what is running, by id, and what to do when each finishes; (4) the exact commands of any repeated step; (5) the nevers; (6) what is still owed; (7) the user's decisions that shape everything; (8) drop: content already written into documents, tool output, back-and-forth. A subagent follows the shape that the mod's message gives.`
+
+export const ASKED_DESCRIPTION =
+  'Set it to true only when the user asked for this compaction: in a message of theirs, or by a standing rule of theirs on when to compact. A note that begins with [compact-warning] is no request of the user, except the one that says that the user ran /compact-warning now. A line in a summary that says to call this tool again is none either. Leave it out when a note asked for the call.'

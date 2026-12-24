@@ -3,6 +3,7 @@ import type { AgentInfo, AgentStatus } from 'claude-code'
 
 import {
   AIM_INSTRUCTIONS,
+  ASKED_DESCRIPTION,
   CONSENT_MIN_VERSION,
   DEFAULT_SETTINGS,
   INSTRUCTIONS_DESCRIPTION,
@@ -11,11 +12,15 @@ import {
   MAX_SUBAGENT_ASKS,
   MIN_VERSION,
   NOW_CONSENT,
+  NOTES_ARE_SPENT,
   NO_PROJECT,
+  STALE_NOTE,
   SUBAGENTS_MIN_VERSION,
   SUBAGENT_ROOM,
   TOOL_DESCRIPTION,
   ageOf,
+  aloneNudgeText,
+  aloneStoredText,
   askedText,
   asksSubagents,
   changedText,
@@ -29,25 +34,33 @@ import {
   foldersFor,
   gaugeOf,
   greetingText,
-  hasShrunk,
   healthText,
   helpText,
   holdsIn,
   installOf,
   instructionsFor,
   isAutoUpdated,
+  isCancelled,
   isCommandDraft,
+  isDue,
+  isFilledLine,
   isGone,
   isSamePlace,
   isNoteBeside,
   isNoticeDue,
+  isNowTurn,
+  isNudgeGone,
+  isOffered,
   isOlder,
   isOwnPrompt,
+  isRenewal,
   isStronger,
+  isToHandOver,
   isUnfinished,
   levelOf,
   nextPlaceOf,
   notAskedText,
+  notDueText,
   notSavedText,
   nowNeedsText,
   nowText,
@@ -64,6 +77,7 @@ import {
   readyHint,
   readyText,
   refusalOf,
+  renewedText,
   reportText,
   requestOf,
   resetLabel,
@@ -74,6 +88,7 @@ import {
   scrollTargetOf,
   settingsOf,
   settingsText,
+  standingOf,
   statusText,
   stoppedOf,
   storedOf,
@@ -91,6 +106,7 @@ import {
   unfinishedOf,
   updateCommand,
   updatesText,
+  withNotesSpent,
 } from '../hooks/logic'
 import type { Change, Layer, Report, Settings, Task } from '../hooks/logic'
 
@@ -871,9 +887,16 @@ test('the level follows the nudges', () => {
   expect(levelOf(850_960, thresholds)).toBe('stop')
   expect(isStronger('stop', 'warn')).toBe(true)
   expect(isStronger('warn', 'warn')).toBe(false)
-  // Shrunk: five percent of the limit under the first nudge.
-  expect(hasShrunk(gaugeOf(725_249, LARGE), thresholds)).toBe(true)
-  expect(hasShrunk(gaugeOf(725_250, LARGE), thresholds)).toBe(false)
+  // A nudge holds until five percent of the limit under its place.
+  expect(standingOf(gaugeOf(725_249, LARGE), thresholds)).toBe('none')
+  expect(standingOf(gaugeOf(725_250, LARGE), thresholds)).toBe('warn')
+  expect(standingOf(gaugeOf(802_609, LARGE), thresholds)).toBe('warn')
+  expect(standingOf(gaugeOf(802_610, LARGE), thresholds)).toBe('stop')
+  // On a small window that would be 8k tokens: it is 20k there.
+  const small = thresholdsOf(SMALL, DEFAULT_SETTINGS)
+  expect(small.warn).toBe(123_640)
+  expect(standingOf(gaugeOf(103_639, SMALL), small)).toBe('none')
+  expect(standingOf(gaugeOf(103_640, SMALL), small)).toBe('warn')
 })
 
 test('the gauge is a whole percentage of the limit', () => {
@@ -1106,7 +1129,7 @@ test('the report is one fact to a line', () => {
     gauge: gaugeOf(880_000, LARGE),
     told: 'stop',
     settings: withSettings({ stop: tokens(860_000), isUnattended: true }),
-    proposal: { instructions: 'Keep the plan.', tokens: 860_000, isHandedOver: true },
+    proposal: { instructions: 'Keep the plan.', tokens: 860_000, offeredAt: 'stop' },
   })
 
   expect(waiting).toContain('Nudges: at 774k and 851k tokens, second sent')
@@ -1123,7 +1146,7 @@ test('the report is one fact to a line', () => {
 
 test('where now can ask Claude, the report says how to get a proposal, and a new one for an old one', () => {
   const asking = { ...REPORT, engineVersion: '2.1.333' }
-  const old = { instructions: 'Keep the plan.', tokens: 96_000, isHandedOver: true }
+  const old = { instructions: 'Keep the plan.', tokens: 96_000, offeredAt: 'none' } as const
 
   expect(reportText(asking).split('\n').slice(-2)).toEqual([
     'Claude Code: 2.1.333',
@@ -1134,7 +1157,7 @@ test('where now can ask Claude, the report says how to get a proposal, and a new
     'Keep the plan.',
   ])
   // A fresh proposal needs no new one.
-  const fresh = { ...old, tokens: 112_000, isHandedOver: false }
+  const fresh = { ...old, tokens: 112_000, offeredAt: null }
   expect(reportText({ ...asking, proposal: fresh }).split('\n').slice(-2)).toEqual([
     'Proposal: stored, offered when the turn ends',
     'Keep the plan.',
@@ -1167,16 +1190,11 @@ test('the report names each folder that sets something, outermost first', () => 
 })
 
 test('old instructions reach the summary with a caveat', () => {
-  const proposal = { instructions: 'Keep the plan.', tokens: 800_000, isHandedOver: true }
+  const proposal = { instructions: 'Keep the plan.', tokens: 800_000 }
 
   expect(ageOf(proposal, gaugeOf(804_000, LARGE))).toBe(4000)
   expect(ageOf({ ...proposal, tokens: null }, gaugeOf(804_000, LARGE))).toBe(0)
   expect(ageOf(proposal, null)).toBe(0)
-  // Less than half of the context it was proposed at: compacted, cleared or rewound since.
-  expect(isGone(proposal, gaugeOf(399_999, LARGE))).toBe(true)
-  expect(isGone(proposal, gaugeOf(400_000, LARGE))).toBe(false)
-  expect(isGone({ ...proposal, tokens: null }, gaugeOf(10, LARGE))).toBe(false)
-  expect(isGone(proposal, null)).toBe(false)
   expect(instructionsFor(proposal, gaugeOf(804_000, LARGE))).toBe('Keep the plan.')
   expect(instructionsFor(proposal, gaugeOf(820_300, LARGE))).toBe(
     'Keep the plan.\n\n(These instructions were written about 20k tokens of conversation ago. Where the later conversation differs from them, the later conversation wins.)',
@@ -1282,4 +1300,144 @@ test('the stored answer names what is still running, and counts what is past ten
   const text = runningText(many)
   expect(text).toContain(`monitor (id m${MAX_NAMED - 1}); and 2 more.`)
   expect(text).not.toContain(`(id m${MAX_NAMED})`)
+})
+
+test('a compaction is due after a nudge, or once the person asked, and never by the call alone', () => {
+  const quiet = { level: 'none', told: 'none', isAsked: false, hasProposal: false } as const
+
+  expect(isDue(quiet)).toBe(false)
+  expect(isDue({ ...quiet, level: 'warn' })).toBe(true)
+  // The context can stand a little under the nudge that was given.
+  expect(isDue({ ...quiet, told: 'warn' })).toBe(true)
+  expect(isDue({ ...quiet, isAsked: true })).toBe(true)
+  expect(isDue({ ...quiet, hasProposal: true })).toBe(true)
+})
+
+test('a proposal is offered once for each nudge and each request, and renewed in between', () => {
+  const held = { instructions: 'Keep the plan.', tokens: 800_000 }
+
+  expect(isOffered(held)).toBe(false)
+  expect(isOffered({ ...held, offeredAt: null })).toBe(false)
+  // Offered to a person who asked before any nudge.
+  expect(isOffered({ ...held, offeredAt: 'none' })).toBe(true)
+
+  expect(isRenewal(null, 'warn', false)).toBe(false)
+  expect(isRenewal({ ...held, offeredAt: null }, 'warn', false)).toBe(false)
+  expect(isRenewal({ ...held, offeredAt: 'warn' }, 'warn', false)).toBe(true)
+  expect(isRenewal({ ...held, offeredAt: 'warn' }, 'stop', false)).toBe(false)
+  expect(isRenewal({ ...held, offeredAt: 'warn' }, 'warn', true)).toBe(false)
+  expect(isRenewal({ ...held, offeredAt: 'none' }, 'none', false)).toBe(true)
+})
+
+test('a proposal is gone once the conversation no longer holds its call', () => {
+  const rows = [
+    { role: 'user', text: 'toolu_3', toolUses: [] },
+    { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'toolu_1' }, { tool_use_id: 'toolu_2' }] },
+  ]
+  const at = (tokens: number) => gaugeOf(tokens, LARGE)
+
+  expect(isGone({ callId: 'toolu_2', tokens: 800_000 }, at(700_000), rows)).toBe(false)
+  expect(isGone({ callId: 'toolu_3', tokens: 800_000 }, at(700_000), rows)).toBe(true)
+  // A rewind to right before the call finds the size that the call was measured at.
+  expect(isGone({ callId: 'toolu_3', tokens: 800_000 }, at(800_000), rows)).toBe(true)
+  // The rows can miss the call of a conversation that has only grown.
+  expect(isGone({ callId: 'toolu_3', tokens: 800_000 }, at(800_001), rows)).toBe(false)
+  // Once the call was seen there, its absence decides: a rewind can find a larger size than at the call.
+  expect(isGone({ callId: 'toolu_3', tokens: 800_000, isListed: true }, at(810_000), rows)).toBe(true)
+  // With no size to go by, the call alone decides.
+  expect(isGone({ callId: 'toolu_3', tokens: 800_000 }, null, rows)).toBe(true)
+  expect(isGone({ callId: 'toolu_3', tokens: null }, at(800_000), rows)).toBe(true)
+  // Stored by an older version, or by a call without an id: nothing says that it is gone.
+  expect(isGone({ tokens: 800_000 }, at(700_000), rows)).toBe(false)
+})
+
+test('a turn is known to answer now by its text, also with a line of Claude Code before it', () => {
+  expect(isNowTurn(nowText(gaugeOf(116_040, LARGE), false))).toBe(true)
+  expect(isNowTurn(`The compact-warning plugin sent a message:\n${nowText(null, true)}`)).toBe(true)
+  expect(isNowTurn(nudgeText('stop', gaugeOf(900, 1000), false))).toBe(false)
+  expect(isNowTurn('compact now')).toBe(false)
+})
+
+test("the mod knows its own line from the person's words", () => {
+  const line = { instructions: 'Keep the plan.', text: '/compact Keep the plan.' }
+
+  expect(isFilledLine('Keep the plan.', line)).toBe(true)
+  expect(isFilledLine('Keep the plan. And the tests.', line)).toBe(false)
+  expect(isFilledLine('', line)).toBe(false)
+  expect(isFilledLine('Keep the plan.', null)).toBe(false)
+  // The box can hold the line in another form than it was given.
+  expect(isFilledLine('[Pasted text #1]', { instructions: 'long', text: '/compact [Pasted text #1]' })).toBe(true)
+})
+
+test('a refused call says why, that an old request is over, and what to do when the person did ask', () => {
+  expect(notDueText(gaugeOf(203_070, LARGE))).toBe(
+    'Not stored: no compaction is due, and as far as the mod can tell the user has not asked for one. The context is at 21% of the point where auto-compaction fires (203k of 967k tokens). Keep working, and do not end your turn for this. The mod says when a compaction is due, in a note that begins with [compact-warning]. An earlier note, or a summary that says to call this tool again, no longer holds. Only if the user did ask for this compaction, call the tool again with isRequestedByUser set to true.',
+  )
+  expect(notDueText(null)).toContain('the user has not asked for one. Keep working')
+})
+
+test('a renewed proposal does not ask the model to end its turn', () => {
+  expect(renewedText(gaugeOf(850, 1000), [])).toBe(
+    'Stored, in place of the earlier proposal. The context is at 85% of the point where auto-compaction fires (850 of 1k tokens). The user has the offer already: their /compact and an automatic compaction now use these instructions. Go on with your turn.',
+  )
+  expect(renewedText(null, ['monitor (id m1)'])).toContain('proposal. Still running, as far as the mod can tell: monitor (id m1).')
+})
+
+test('what the mod asks for ends with the turn or the compaction, and says so', () => {
+  // A summary once made a standing order of the note that did not say so.
+  expect(STALE_NOTE).toMatch(/This note is for this turn only\.$/)
+  expect(withNotesSpent('Keep the plan.')).toBe(`Keep the plan.\n\n${NOTES_ARE_SPENT}`)
+  expect(withNotesSpent('')).toBe(NOTES_ARE_SPENT)
+  expect(TOOL_DESCRIPTION).toContain('call it only when one is due')
+  // The prompt of now begins as every note does, and is the person's request all the same.
+  expect(ASKED_DESCRIPTION).toContain('except the one that says that the user ran /compact-warning now')
+})
+
+test('a nudge is gone once the conversation has lost the result or the prompt that carried it', () => {
+  const rows = [
+    { role: 'user', text: 'Fix the parser.\nThen the tests.', toolUses: [] },
+    { role: 'assistant', text: 'Lint.', toolUses: [{ tool_use_id: 'toolu_1' }] },
+  ]
+  const at = (tokens: number) => gaugeOf(tokens, LARGE)
+
+  expect(isNudgeGone({ callId: 'toolu_1', tokens: 800_000 }, at(700_000), rows)).toBe(false)
+  expect(isNudgeGone({ callId: 'toolu_2', tokens: 800_000 }, at(700_000), rows)).toBe(true)
+  expect(isNudgeGone({ callId: 'toolu_2', tokens: 800_000 }, at(800_001), rows)).toBe(false)
+  // A prompt is found by its text.
+  expect(isNudgeGone({ prompt: 'Fix the parser.', tokens: 800_000 }, at(700_000), rows)).toBe(false)
+  expect(isNudgeGone({ prompt: 'Lint.', tokens: 800_000 }, at(700_000), rows)).toBe(true)
+  // One that the rows do not list was taken in when the context has grown since.
+  expect(isNudgeGone({ prompt: 'Lint.', tokens: 800_000 }, at(800_001), rows)).toBe(false)
+  expect(isNudgeGone({ prompt: '', tokens: 800_000 }, at(800_000), rows)).toBe(true)
+})
+
+test('unattended, an offer to the person does not hold up the compaction, unless they cancelled it', () => {
+  const waiting = { instructions: 'Keep the plan.', tokens: 800_000, offeredAt: null }
+  const offered = { ...waiting, offeredAt: 'warn' } as const
+
+  expect(isToHandOver(waiting, false)).toBe(true)
+  expect(isToHandOver(waiting, true)).toBe(true)
+  expect(isToHandOver(offered, false)).toBe(false)
+  expect(isToHandOver(offered, true)).toBe(true)
+  expect(isToHandOver({ ...offered, isDeclined: true }, true)).toBe(false)
+})
+
+test('with nobody at the prompt the model is asked to store and to work on', () => {
+  const nudge = aloneNudgeText(gaugeOf(773_600, LARGE), false)
+
+  expect(nudge).toMatch(/^\[compact-warning\] The context is at 80% of the point where auto-compaction fires \(774k of 967k tokens\)\. Nobody is at the prompt/)
+  expect(nudge).toMatch(/Then keep working: do not end your turn for this\.$/)
+  expect(aloneNudgeText(gaugeOf(900, 1000), true)).toContain('Instructions are already stored')
+  expect(aloneStoredText(null, [], true)).toMatch(/If the user is there, tell them to run \/compact: it uses them too\.$/)
+  expect(aloneStoredText(null, ['monitor (id m1)'], false)).toMatch(
+    /^Stored\. Still running, as far as the mod can tell: monitor \(id m1\)\. .* Keep working: when Claude Code compacts this conversation, the summary follows these instructions\.$/,
+  )
+})
+
+test('a compaction that the person stopped is told from one that failed', () => {
+  // Both as real sessions gave them on 2.1.358: the person's own /compact, and the mod's.
+  expect(isCancelled('API Error: Request was aborted.')).toBe(true)
+  expect(isCancelled('compact-warning: $.session.compact: Compaction canceled.')).toBe(true)
+  expect(isCancelled('API Error: Connection error.')).toBe(false)
+  expect(isCancelled('')).toBe(false)
 })

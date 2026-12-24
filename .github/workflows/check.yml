@@ -57,7 +57,7 @@ jobs:
       - name: Install Claude Code from the latest channel
         if: steps.token.outputs.present == 'true'
         run: npm install --global "@anthropic-ai/claude-code@latest"
-      - name: Run three real sessions with the mod
+      - name: Run four real sessions with the mod
         if: steps.token.outputs.present == 'true'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

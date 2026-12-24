@@ -99,6 +99,9 @@ The screen then has the toast at the top right and the status line under the pro
 .claude/skills/run-compact-warning/driver.py --dir "$D" wait --for 'Compacted' --timeout 150
 ```
 
+The tool takes a proposal only when there is a reason. Without a nudge, ask in words: 'I want
+to compact this conversation. Propose a compaction with the compact-warning tool.'
+
 ### Compact now
 
 `/compact-warning now` asks Claude for a proposal at once. Give the session a small task
@@ -248,7 +251,7 @@ It runs the strict validation, with the type check, and the tests. It needs no l
 tools/live-check
 ```
 
-Three headless Haiku sessions, about four minutes, about eight cents. To run one of them,
+Four headless Haiku sessions, about five minutes, about ten cents. To run one of them,
 name it: `tools/live-check subagents`. It uses the installed mod. For this working copy,
 when it is not the installed one:
 

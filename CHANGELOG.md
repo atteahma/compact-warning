@@ -4,6 +4,43 @@ Each release names the Claude Code versions it was checked on. Claude Code ships
 daily, so a release can stop working on a later version. The daily check in this repository
 shows when that happens.
 
+## 0.7.0
+
+Checked on Claude Code 2.1.358. The tests also pass on 2.1.325, the oldest version it runs
+on.
+
+- **A compaction is offered only when there is a reason:** a nudge, `/compact-warning now`,
+  or your own words. Before, the mod took any proposal, so an old note that a summary had
+  carried over could bring up a compaction right after one
+  ([issue 1](https://github.com/atteahma/compact-warning/issues/1)). With `unattended on` it
+  would have run by itself.
+- **Summaries no longer carry the mod's notes over.** Every summary is told that they are
+  over.
+- **The `/compact` line leaves the prompt box with its proposal.** After an automatic
+  compaction it stayed there, and Enter compacted a second time.
+- **The `/compact` line is the newest one.** When Claude renewed a proposal, the old line
+  stayed in the prompt box, and Enter used the old instructions.
+- **The line no longer lands between your messages.** With a message queued, the mod filled
+  the prompt box just before that message's turn began. It now waits until the session is at
+  rest. When you stop a turn, it leaves the box alone.
+- **A rewind takes a proposal back** when it goes to before it. So does `/resume`, and a
+  switch to a model with a larger window.
+- **One offer for each nudge.** A proposal that Claude renews while you keep working no
+  longer fills the prompt box again, and `Hide` holds.
+- **A subagent's instructions are fresh.** One that proposed too early was not asked again,
+  and its compaction used the early instructions.
+- **`claude -p` runs to its end.** At a nudge Claude was told to end its turn for a person
+  who was not there. It now stores its instructions and keeps working.
+- **A nudge is taken back when it no longer holds,** after a rewind or when you move it with
+  `warn` or `stop`. It then comes again at its place. Before, it could stay silent up to the
+  automatic compaction.
+- **A change of model or of the auto-compaction window counts from the next prompt on.** It
+  could take five minutes.
+- **`unattended on` also takes a proposal that already waits.** The end of the next turn
+  compacts. So does one after a turn that ended in an error.
+- **Nothing is offered while a compaction runs,** in the prompt box, above it or under it.
+- **An error leaves the status line and the report** once the same work succeeds again.
+
 ## 0.6.0
 
 Checked on Claude Code 2.1.337 and 2.1.354. The tests also pass on 2.1.325, the oldest

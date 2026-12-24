@@ -1,14 +1,55 @@
 /** The strongest nudge the model has had since the context last shrank. */
 export type Told = 'none' | 'warn' | 'stop'
 
-/** The compaction the model proposed, kept until a compaction runs. */
+/**
+ * The compaction the model proposed. It is kept while it can still be used: until
+ * a compaction runs, or its state leaves the conversation, or none is due.
+ *
+ * A mod that is reloaded keeps its state. So a field that a later version added
+ * can be absent, in a proposal that an older version stored.
+ */
 export type Proposal = {
   /** What the summary must keep and drop, as the model wrote it. */
   instructions: string
   /** The context's size in tokens when it was proposed; null when unknown. */
   tokens: number | null
-  /** True once the /compact line was offered to the person. */
-  isHandedOver: boolean
+  /**
+   * The strongest nudge the model had had when the /compact line was offered to
+   * the person; null or absent while it was not offered.
+   */
+  offeredAt?: Told | null
+  /**
+   * True when the person asked for it. It then waits for them, however empty the
+   * context is. One that a nudge asked for goes when the nudge no longer holds.
+   */
+  isAsked?: boolean
+  /**
+   * The id of the tool call that stored it. A rewind that takes the call out of
+   * the conversation takes the proposal's state with it.
+   */
+  callId?: string
+  /** True once the mod has found that call in the conversation: from then on its absence tells. */
+  isListed?: boolean
+  /** True when the person cancelled its compaction: with `unattended` on, it is then theirs to start. */
+  isDeclined?: boolean
+}
+
+/** Where the model got its strongest nudge: how the mod knows whether the conversation still holds it. */
+export type NudgePlace = {
+  /** The context's size in tokens when the nudge was given. */
+  tokens: number
+  /** The id of the tool call whose result carried it. */
+  callId?: string
+  /** How the prompt that carried it begins; absent when a tool call did. */
+  prompt?: string
+}
+
+/** The /compact line the mod last put in the prompt box. */
+export type FilledLine = {
+  /** The instructions in it. */
+  instructions: string
+  /** The box's text right after: how the mod knows its own line again. */
+  text: string
 }
 
 /** What the mod holds for a subagent whose context is close to its compaction. */
@@ -101,7 +142,12 @@ declare module 'claude-code' {
   interface PluginState {
     'compact-warning': {
       told: Told
+      toldAt: NudgePlace | null
       proposal: Proposal | null
+      /** Kept after the line has left the box: a /compact that waits in the queue can still hold it. */
+      filledLine: FilledLine | null
+      /** True while the main conversation is compacted: nothing is offered then. */
+      isCompacting: boolean
       gauge: Gauge | null
       isRowHidden: boolean
       greeting: Greeting | null

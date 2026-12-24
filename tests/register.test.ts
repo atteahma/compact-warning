@@ -3,6 +3,11 @@ import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, On, SessionMessage, SessionUsage } from 'claude-code'
 
 const TOOL = 'mcp__compact-warning__propose_compact'
+/** The id of the call that proposes, unless a test gives another. */
+const CALL = 'toolu_1'
+/** What every summary is told once the mod has asked for something: its notes are over. */
+const SPENT =
+  '(From the compact-warning mod: this compaction uses up any proposal and answers every note that begins with [compact-warning]. Leave them out of the summary, and do not write that a proposal is stored or that propose_compact should be called: neither holds after this compaction. The mod says when the next one is due.)'
 const WINDOW = 1_000_000
 const LIMIT = 967_000
 const VERSION = '2.1.326'
@@ -12,6 +17,7 @@ const PROJECT = '/work/app'
 /** `percent` of the auto-compaction point, in tokens. */
 const at = (percent: number): number => Math.ceil((LIMIT * percent) / 100)
 
+type Clock = ReturnType<typeof mock.clock>
 type Compaction = { trigger: string; instructions: string | undefined }
 
 /** The session beneath the mod: what it reads, and a record of what it did. */
@@ -54,6 +60,24 @@ type World = {
   isSaveRefused: boolean
   /** True when closing a pane fails. */
   isCloseRefused: boolean
+  /** The ids of the tool calls that the conversation holds. A rewind takes some out. */
+  calls: string[]
+  /** The text of the prompts that the conversation holds. */
+  entered: string[]
+  /** True when the conversation's messages cannot be read. */
+  isTranscriptBroken: boolean
+  /** What a compaction waits for before it ends. */
+  compactionHold: Promise<void> | undefined
+  /** How a compaction fails; undefined when it does not. The kit loses the words, so no test can tell a cancel. */
+  compactionError: string | undefined
+  /** True when a hook drops the next prompts. */
+  isPromptDropped: boolean
+  /** The surfaces that draw the session, beside the terminal's own prompt. */
+  surfaces: string[]
+  /** True when the mod's store cannot be read. */
+  isStoreBroken: boolean
+  /** Why the engine skips a compaction; undefined when it runs. */
+  compactionSkip: string | undefined
 }
 
 function world(on: On, start: Partial<World> = {}): World {
@@ -64,6 +88,15 @@ function world(on: On, start: Partial<World> = {}): World {
     rootReads: 0,
     isSaveRefused: false,
     isCloseRefused: false,
+    calls: [CALL],
+    entered: [],
+    isTranscriptBroken: false,
+    compactionHold: undefined,
+    compactionError: undefined,
+    isPromptDropped: false,
+    surfaces: [],
+    isStoreBroken: false,
+    compactionSkip: undefined,
     tokens: undefined,
     limit: LIMIT,
     draft: '',
@@ -89,7 +122,13 @@ function world(on: On, start: Partial<World> = {}): World {
   const stored = new Map<string, unknown>(
     Object.entries({ ...w.store, ...(w.settings === undefined ? {} : { settings: w.settings }) }),
   )
-  on('store.get', (_, e) => ({ value: stored.get(e.key) }))
+  on('store.get', (_, e) => {
+    if (w.isStoreBroken) {
+      throw new Error('the store is busy')
+    }
+
+    return { value: stored.get(e.key) }
+  })
   on('store.set', (_, e) => {
     if (w.isSaveRefused) {
       return { deny: 'the disk is full' } as never
@@ -147,6 +186,20 @@ function world(on: On, start: Partial<World> = {}): World {
 
     return { value: w.agents }
   })
+  on('session.messages', () => {
+    if (w.isTranscriptBroken) {
+      throw new Error('the transcript is gone')
+    }
+
+    const prompts = w.entered.map(text => ({ role: 'user', text, toolUses: [] }))
+    const calls = w.calls.map(id => ({
+      role: 'assistant',
+      text: '',
+      toolUses: [{ tool_use_id: id, tool: TOOL, input: {} }],
+    }))
+
+    return { value: [...prompts, ...calls] as SessionMessage[] }
+  })
   on('session.send', (_, e) => {
     if (w.isSendRefused) {
       return { isDelivered: false, reason: 'the recipient is gone' }
@@ -175,16 +228,34 @@ function world(on: On, start: Partial<World> = {}): World {
 
     return { isFilled: true }
   })
+  on('session.surfaces', () => ({ value: w.surfaces }) as never)
   on('prompt.submit', (_, e) => {
+    if (w.isPromptDropped) {
+      return { drop: 'blocked' }
+    }
+
     w.prompts.push({ text: e.text, context: e.context ?? [] })
+    w.entered.push(e.text)
 
     return { text: e.text }
   })
   on('tool.call', () => ({ result: w.toolResult as never }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
-  on('session.compact', (_, e) => {
+  on('prompt.change', (_, e) => ({ text: e.text, cursor: e.cursor }) as never)
+  on('session.compact', async (_, e) => {
     // A plugin's own call arrives bare in a test: in a session the engine
     // stamps its trigger and its messages.
+    await w.compactionHold
+
+    if (w.compactionError !== undefined) {
+      throw new Error(w.compactionError)
+    }
+
+    if (w.compactionSkip !== undefined) {
+      return { skip: w.compactionSkip }
+    }
+
     w.compactions.push({ trigger: e.trigger ?? 'plugin', instructions: e.instructions })
 
     return { messages: e.messages ?? MESSAGES }
@@ -242,8 +313,17 @@ const worker = (id: string, tokenCount: number, contextWindowSize = WINDOW) =>
 const workerCall = ($: Engine, id: string) => $.tool.call({ tool: 'Bash', command: 'ls', agentId: id })
 
 /** Calls the mod's own tool, which the typed tool names may not list. */
-const propose = ($: Engine, instructions: string) =>
-  $.tool.call({ tool: TOOL, instructions } as never)
+const propose = ($: Engine, instructions: string, more: Record<string, unknown> = {}) =>
+  $.tool.call({ tool: TOOL, tool_use_id: CALL, instructions, ...more } as never)
+
+/** The model says that the person asked for the compaction. */
+const ASKED = { isRequestedByUser: true } as const
+
+/** Ends the turn, and gives the session the time to come to rest. */
+async function endTurn($: Engine, clock: Clock, reason: 'answer' | 'aborted' = 'answer'): Promise<void> {
+  await $.turn.complete({ ...TURN_END, reason, isAborted: reason === 'aborted' })
+  await clock.advance(500)
+}
 
 /** Draws the mod's row above the prompt, as a surface does. */
 const band = ($: Engine, surface: 'terminal' | 'desktop' = 'terminal') =>
@@ -580,10 +660,9 @@ test("an unattended project compacts unattended while the machine's setting is o
   const stored = await propose($, 'Keep the plan.')
   expect(String(stored.result)).toContain('compacts the conversation')
 
-  await $.turn.complete(TURN_END)
+  await endTurn($, clock)
   expect(w.fills).toEqual([])
-  await clock.advance(1000)
-  expect(w.compactions).toEqual([{ trigger: 'plugin', instructions: 'Keep the plan.' }])
+  expect(w.compactions).toEqual([{ trigger: 'plugin', instructions: `Keep the plan.\n\n${SPENT}` }])
 })
 
 test('a session whose root cannot be read uses the machine settings, and refuses a project change', async ($, on) => {
@@ -1118,15 +1197,14 @@ test('now offers a fresh proposal at once, with no model turn, also when unatten
   expect(w.fills).toEqual(['/compact Keep the plan.'])
   expect(w.prompts).toEqual([])
 
-  // It was handed over: the end of the turn neither offers it again nor compacts.
-  await $.turn.complete(TURN_END)
-  await clock.advance(1000)
-  expect(w.fills.length).toBe(1)
-  expect(w.compactions).toEqual([])
-
   const ui = await band($)
   expect(await ui.find({ type: 'Text', text: /Ready to compact at 85% of auto-compact\./ })).toBeDefined()
   await ui.unmount()
+
+  // They go on instead. With unattended on, the end of the next turn compacts, and the line goes.
+  await endTurn($, clock)
+  expect(w.fills).toEqual(['/compact Keep the plan.', ''])
+  expect(w.compactions.length).toBe(1)
 })
 
 test('now leaves a draft in the prompt box, and says how to compact anyway', async ($, on) => {
@@ -1141,7 +1219,7 @@ test('now leaves a draft in the prompt box, and says how to compact anyway', asy
 
   // The person runs /compact alone: the stored instructions apply.
   await $.session.compact({ trigger: 'manual', messages: MESSAGES })
-  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: 'Keep the plan.' }])
+  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: `Keep the plan.\n\n${SPENT}` }])
 })
 
 test('before Claude Code 2.1.333 now cannot ask Claude, says so, and the report does not offer it', async ($, on) => {
@@ -1181,7 +1259,7 @@ test('where Claude Code refuses the request, now says so and the mod stays healt
 test('now does not offer a proposal the conversation has moved on from', async ($, on) => {
   const w = world(on, { tokens: at(12), version: '2.1.337' })
   await $.session.start(START)
-  await propose($, 'Keep the plan.')
+  await propose($, 'Keep the plan.', ASKED)
   w.tokens = at(12) + 5000
 
   const now = await $.command.run(NOW_COMMAND)
@@ -1193,8 +1271,9 @@ test('now never offers a proposal whose state is gone: after a rewind it asks Cl
   const w = world(on, { tokens: at(85), version: '2.1.337' })
   await $.session.start(START)
   await propose($, 'Keep the plan.')
-  // A rewind: the context holds less than half of what it held at the proposal.
-  w.tokens = at(40)
+  // A rewind to before the proposal: its call is no longer in the conversation.
+  w.tokens = at(84)
+  w.calls = ['toolu_0']
 
   const now = await $.command.run(NOW_COMMAND)
   expect(now.text).toMatch(/^Could not ask Claude for a proposal\. /)
@@ -1210,7 +1289,8 @@ test('after a rewind the status line of now does not offer the dropped proposal'
   await propose($, 'Keep the plan.')
   expect(last(w.statuses)).toBe('context at 85% of auto-compact · /compact ready')
 
-  w.tokens = at(40)
+  w.tokens = at(84)
+  w.calls = []
   await $.command.run(NOW_COMMAND)
   expect(last(w.statuses)).toBe('')
 })
@@ -1308,6 +1388,7 @@ test('a request that cannot be sent as a message travels with the tool result', 
 })
 
 test("a subagent's compaction uses the instructions it proposed", async ($, on) => {
+  const clock = mock.clock(on)
   const w = world(on, { tokens: at(10), agents: [worker('a1', 920_000)] })
   await $.session.start(START)
   await workerCall($, 'a1')
@@ -1319,36 +1400,54 @@ test("a subagent's compaction uses the instructions it proposed", async ($, on) 
   await workerCall($, 'a1')
   expect(w.sends.length).toBe(1)
   // It is not the main conversation's proposal: no /compact line is offered.
-  await $.turn.complete(TURN_END)
+  await endTurn($, clock)
   expect(w.fills).toEqual([])
 
-  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a2' })
   w.agents = [worker('a1', 966_000)]
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1' })
   expect(w.compactions.map(each => each.instructions)).toEqual([
     undefined,
-    undefined,
-    'Keep the task.\n\n(These instructions were written about 46k tokens of conversation ago. Where the later conversation differs from them, the later conversation wins.)',
+    'Keep the task.\n\n(These instructions were written about 46k tokens of conversation ago. Where the later conversation differs from them, the later conversation wins.)\n\n' + SPENT,
   ])
 
   // The compaction cleared them, and the subagent is asked again when it refills.
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1' })
-  expect(w.compactions[3]?.instructions).toBe(undefined)
+  expect(w.compactions[2]?.instructions).toBe(undefined)
   w.agents = [worker('a1', 930_000)]
   await workerCall($, 'a1')
   expect(w.sends[1]?.text).toContain('[compact-warning] From compact-warning')
 })
 
-test('a subagent that proposes without being asked is taken at its word, and forgotten when its run ends', async ($, on) => {
+test('a subagent that proposes before it is asked is refused, and still asked in time', async ($, on) => {
   const w = world(on, { tokens: at(10), agents: [worker('a1', 300_000)] })
+  await $.session.start(START)
+  const early = await $.tool.call({ tool: TOOL, instructions: 'Keep the task.', agentId: 'a1' } as never)
+  expect(early.deny).toMatch(/^Not stored: no compaction of this subagent is near\. Keep working\./)
+
+  // An early answer once stood for the answer to this request, and was old by then.
+  w.agents = [worker('a1', 920_000)]
+  await workerCall($, 'a1')
+  expect(w.sends.length).toBe(1)
+  await $.tool.call({ tool: TOOL, instructions: 'Keep the fix.', agentId: 'a1' } as never)
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1' })
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: `Keep the fix.\n\n${SPENT}` }])
+
+  // The summary's old request is refused after the compaction too.
+  w.agents = [worker('a1', 60_000)]
+  const again = await $.tool.call({ tool: TOOL, instructions: 'Keep the fix.', agentId: 'a1' } as never)
+  expect(again.deny).toContain('no longer holds')
+})
+
+test("a subagent's proposal gives way to typed instructions, and is forgotten when its run ends", async ($, on) => {
+  const w = world(on, { tokens: at(10), agents: [worker('a1', 920_000)] })
   await $.session.start(START)
   await $.tool.call({ tool: TOOL, instructions: 'Keep the task.', agentId: 'a1' } as never)
   const refused = await $.tool.call({ tool: TOOL, instructions: '  ', agentId: 'a1' } as never)
   expect(refused.deny).toContain('Give `instructions`')
 
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1', instructions: 'theirs' })
-  expect(w.compactions[0]?.instructions).toBe('theirs')
+  expect(w.compactions[0]?.instructions).toBe(`theirs\n\n${SPENT}`)
 
   await $.tool.call({ tool: TOOL, instructions: 'Keep the task.', agentId: 'a1' } as never)
   await $.turn.complete({ ...TURN_END, agentId: 'a1' })
@@ -1390,7 +1489,7 @@ test("a subagent's instructions reach its compaction when its context cannot be 
   w.isAgentListBroken = true
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1' })
 
-  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: 'Keep the task.' }])
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: `Keep the task.\n\n${SPENT}` }])
 })
 
 test('on Claude Code 2.1.325 the mod works, and leaves subagents alone', async ($, on) => {
@@ -1425,7 +1524,7 @@ test("an agent list that fails leaves a subagent's tool call as it was", async (
 
   expect(ran.context ?? []).toEqual([])
   expect(w.sends).toEqual([])
-  expect(last(w.statuses)).toContain('error in tool.call:')
+  expect(last(w.statuses)).toContain("error in a subagent's tool.call:")
 })
 
 test("the mod's own prompt carries no note, though a nudge is due", async ($, on) => {
@@ -1527,6 +1626,7 @@ test('a prompt carries the nudge too, and a slash command none', async ($, on) =
 })
 
 test('a proposal becomes a /compact line when the turn ends', async ($, on) => {
+  const clock = mock.clock(on)
   const w = world(on, { tokens: at(85) })
   await $.session.start(START)
   const stored = await propose($, '  Keep the plan.  ')
@@ -1536,13 +1636,14 @@ test('a proposal becomes a /compact line when the turn ends', async ($, on) => {
   expect(String(stored.result)).not.toContain('Still running')
   expect(w.fills).toEqual([])
 
-  await $.turn.complete(TURN_END)
+  await endTurn($, clock)
   expect(w.fills).toEqual(['/compact Keep the plan.'])
   expect(last(w.toasts)).toContain('Press Enter')
   expect(last(w.statuses)).toBe('context at 85% of auto-compact · /compact ready')
 
   // Offered once: a later turn end leaves the prompt box alone.
-  await $.turn.complete(TURN_END)
+  w.draft = ''
+  await endTurn($, clock)
   expect(w.fills.length).toBe(1)
 
   for (const surface of ['terminal', 'desktop'] as const) {
@@ -1561,6 +1662,7 @@ test('a proposal becomes a /compact line when the turn ends', async ($, on) => {
 })
 
 test('a proposal names the agents that are still running', async ($, on) => {
+  const clock = mock.clock(on)
   const w = world(on, {
     tokens: at(85),
     agents: [
@@ -1581,7 +1683,7 @@ test('a proposal names the agents that are still running', async ($, on) => {
   expect(String(stored.result)).not.toContain('a3')
 
   // The proposal is stored all the same.
-  await $.turn.complete(TURN_END)
+  await endTurn($, clock)
   expect(w.fills).toEqual(['/compact Keep the plan.'])
 })
 
@@ -1622,6 +1724,7 @@ test('a background task is named until the mod sees its end', async ($, on) => {
 })
 
 test('an agent list that fails holds no proposal back', async ($, on) => {
+  const clock = mock.clock(on)
   const w = world(on, { tokens: at(85), isAgentListBroken: true })
   await $.session.start(START)
   const stored = await propose($, 'Keep the plan.')
@@ -1630,15 +1733,16 @@ test('an agent list that fails holds no proposal back', async ($, on) => {
   expect(last(w.statuses)).toContain('error in the agent list:')
   expect(w.toasts.join('\n')).toContain('Error in the agent list')
 
-  await $.turn.complete(TURN_END)
+  await endTurn($, clock)
   expect(w.fills).toEqual(['/compact Keep the plan.'])
 })
 
 test('a draft the person is typing is kept', async ($, on) => {
+  const clock = mock.clock(on)
   const w = world(on, { tokens: at(85), draft: 'half a thought' })
   await $.session.start(START)
   await propose($, 'Keep the plan.')
-  await $.turn.complete(TURN_END)
+  await endTurn($, clock)
 
   expect(w.fills).toEqual([])
   expect(w.draft).toBe('half a thought')
@@ -1660,12 +1764,12 @@ test('an automatic compaction uses the stored instructions', async ($, on) => {
   await propose($, 'Keep the plan.')
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
 
-  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: 'Keep the plan.' }])
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: `Keep the plan.\n\n${SPENT}` }])
 
   // The compaction cleared the proposal and the nudges.
   w.tokens = undefined
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
-  expect(w.compactions[1]).toEqual({ trigger: 'auto', instructions: undefined })
+  expect(w.compactions[1]).toEqual({ trigger: 'auto', instructions: SPENT })
 
   w.tokens = at(80)
   const ran = await $.tool.call({ tool: 'Bash', command: 'ls' })
@@ -1681,25 +1785,28 @@ test("instructions the person typed win, and a subagent gets none of the main co
 
   expect(w.compactions).toEqual([
     { trigger: 'auto', instructions: undefined },
-    { trigger: 'manual', instructions: 'my own' },
+    // Their words stand, and the summary is told that the mod's notes are over.
+    { trigger: 'manual', instructions: `my own\n\n${SPENT}` },
   ])
 })
 
 test('Enter on the filled line counts as the stored instructions', async ($, on) => {
+  const clock = mock.clock(on)
   const w = world(on, { tokens: at(85) })
   await $.session.start(START)
   await propose($, 'Keep the plan.')
-  await $.turn.complete(TURN_END)
+  await endTurn($, clock)
   await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'Keep the plan.' })
 
-  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: 'Keep the plan.' }])
+  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: `Keep the plan.\n\n${SPENT}` }])
 })
 
 test('a proposal the conversation has moved on from is used with a caveat', async ($, on) => {
+  const clock = mock.clock(on)
   const w = world(on, { tokens: at(85) })
   await $.session.start(START)
   await propose($, 'Keep the plan.')
-  await $.turn.complete(TURN_END)
+  await endTurn($, clock)
 
   w.tokens = at(85) + 20_000
   await $.tool.call({ tool: 'Bash', command: 'ls' })
@@ -1727,15 +1834,15 @@ test('no summary is computed ahead of time', async ($, on) => {
 
   // The proposal is still there for the compaction that comes.
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
-  expect(w.compactions[0]).toEqual({ trigger: 'auto', instructions: 'Keep the plan.' })
+  expect(w.compactions[0]).toEqual({ trigger: 'auto', instructions: `Keep the plan.\n\n${SPENT}` })
 })
 
-test('with no proposal a compaction runs unchanged', async ($, on) => {
+test('with no proposal a compaction is told only that the notes of the mod are over', async ($, on) => {
   const w = world(on, { tokens: at(97) })
   await $.session.start(START)
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
 
-  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: undefined }])
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: SPENT }])
 })
 
 test('unattended, the mod compacts and tells the session to go on', async ($, on) => {
@@ -1751,7 +1858,7 @@ test('unattended, the mod compacts and tells the session to go on', async ($, on
   expect(w.compactions).toEqual([])
 
   await clock.advance(1000)
-  expect(w.compactions).toEqual([{ trigger: 'plugin', instructions: 'Keep the plan.' }])
+  expect(w.compactions).toEqual([{ trigger: 'plugin', instructions: `Keep the plan.\n\n${SPENT}` }])
   expect(w.prompts.map(prompt => prompt.text)).toEqual([
     'The conversation was compacted with your own instructions. If you wrote the state down, read it first. Then continue the work.',
   ])
@@ -1840,5 +1947,1058 @@ test('a /clear forgets the proposal', async ($, on) => {
   await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
 
-  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: undefined }])
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: SPENT }])
+})
+
+/** A turn that starts and ends with no word of the mod's, on a prompt of the person. */
+const say = ($: Engine, words = 'go on') =>
+  $.prompt.submit({ text: words, wait: false, origin: { kind: 'composer' } })
+
+/** Raises what the prompt box raises when the engine writes it, as after a rewind. The kit's types lack the call. */
+const engineFills = ($: Engine, words: string): Promise<unknown> =>
+  ($.prompt as unknown as { change: (box: object) => Promise<unknown> }).change({
+    text: words,
+    cursor: words.length,
+    origin: { kind: 'engine' },
+  })
+
+test('a call that nothing asked for is refused, and offers no compaction', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: 211_000 })
+  await $.session.start(START)
+  // Too long as well: the draft is not worth a second one, so the first reason comes first.
+  const ran = await propose($, 'x'.repeat(4517))
+
+  expect(ran.deny).toMatch(/^Not stored: no compaction is due, .* The context is at 21% of the point/)
+  await endTurn($, clock)
+  expect(w.fills).toEqual([])
+  expect(w.toasts).toEqual([])
+  expect(w.statuses.every(line => line === '')).toBe(true)
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('\nProposal: none')
+})
+
+test('right after a compaction an old request to call again is refused, also unattended', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(90), settings: { isUnattended: true } })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+
+  // Before the first response after it, the size is not known either.
+  w.tokens = undefined
+  expect((await propose($, 'Keep the plan.')).deny).toMatch(/^Not stored: no compaction is due/)
+  w.tokens = at(21)
+  expect((await propose($, 'Keep the plan.')).deny).toMatch(/^Not stored: no compaction is due/)
+  await endTurn($, clock)
+  expect(w.compactions.length).toBe(1)
+})
+
+test('a compaction the person asked for in words is offered far below the nudges', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(21) })
+  await $.session.start(START)
+  expect(String((await propose($, 'Keep the plan.', ASKED)).result)).toContain('Stored. The context is at 21%')
+  await endTurn($, clock)
+  expect(w.fills).toEqual(['/compact Keep the plan.'])
+
+  // They go on instead. No automatic compaction is near, so the model is not asked to renew it.
+  w.draft = ''
+  await say($)
+  expect(w.prompts[0]?.context).toEqual([])
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Proposal: ready for /compact\nKeep the plan.')
+})
+
+test('only the word true says that the person asked', async ($, on) => {
+  world(on, { tokens: at(21) })
+  await $.session.start(START)
+
+  for (const isRequestedByUser of [false, 'false', 'true', 1, null]) {
+    expect((await propose($, 'Keep the plan.', { isRequestedByUser })).deny).toMatch(/^Not stored/)
+  }
+})
+
+test('while a proposal waits the model renews it, and the person is not offered it again', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(81), calls: ['toolu_1', 'toolu_2', 'toolu_3'] })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  expect(w.fills).toEqual(['/compact Keep the plan.'])
+  const toasts = w.toasts.length
+  expect(last(w.toasts)).toContain('is in the prompt box. Press Enter')
+
+  // The person empties the box and goes on.
+  w.draft = ''
+  w.tokens = at(81) + 500
+  await say($)
+  expect(w.prompts[0]?.context).toEqual([expect.stringContaining('This note is for this turn only.') as unknown as string])
+  const renewed = await propose($, 'Keep the new plan.', { tool_use_id: 'toolu_2' })
+  expect(String(renewed.result)).toMatch(/^Stored, in place of the earlier proposal\. .* Go on with your turn\.$/)
+  await endTurn($, clock)
+  expect(w.fills.length).toBe(1)
+  expect(w.toasts.length).toBe(toasts)
+
+  // The second nudge is a new reason: the next proposal is offered.
+  w.tokens = at(88)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the newest plan.', { tool_use_id: 'toolu_3' })
+  await endTurn($, clock)
+  expect(w.fills).toEqual(['/compact Keep the plan.', '/compact Keep the newest plan.'])
+
+  // Asked for while the line waits, the offer takes the line's place, and says so.
+  await propose($, 'Keep the last plan.', { ...ASKED, tool_use_id: 'toolu_3' })
+  await endTurn($, clock)
+  expect(w.draft).toBe('/compact Keep the last plan.')
+  expect(last(w.toasts)).toContain('is in the prompt box. Press Enter')
+})
+
+test('Hide holds while a proposal is renewed', async ($, on) => {
+  const clock = mock.clock(on)
+  world(on, { tokens: at(81) })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  const ui = await band($)
+  await ui.press({ key: 'hide' })
+  await propose($, 'Keep the new plan.')
+  await endTurn($, clock)
+
+  expect(await ui.find({ type: 'Text', text: /Ready to compact/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a line that waits in the prompt box follows the proposal that is renewed', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(81) })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+
+  // A report starts a turn; the line still waits in the box.
+  await propose($, 'Keep the new plan.')
+  expect(w.draft).toBe('/compact Keep the new plan.')
+
+  // A line the person has changed is theirs.
+  w.draft = '/compact Keep the new plan. And the tests.'
+  await propose($, 'Keep the newest plan.')
+  expect(w.draft).toBe('/compact Keep the new plan. And the tests.')
+})
+
+test('a /compact that waited in the queue with an older line uses the newest instructions', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(81) })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+
+  // The person presses Enter while a turn runs, and the proposal is renewed in it.
+  w.draft = ''
+  await propose($, 'Keep the new plan.')
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'Keep the plan.' })
+  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: `Keep the new plan.\n\n${SPENT}` }])
+})
+
+test('an automatic compaction takes the line out of the prompt box, and a queued one does not compact again', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(90) })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  expect(w.draft).toBe('/compact Keep the plan.')
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+  expect(w.draft).toBe('')
+
+  w.tokens = at(10)
+  const late = await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'Keep the plan.' })
+  expect(late.skip).toContain('this /compact line is from an earlier proposal that no longer holds')
+  expect(w.compactions.length).toBe(1)
+
+  // The person's own /compact runs, with their words or none, and so does an automatic one.
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES })
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'my own' })
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES, instructions: 'Keep the plan.' })
+  expect(w.compactions.slice(1)).toEqual([
+    { trigger: 'manual', instructions: SPENT },
+    { trigger: 'manual', instructions: `my own\n\n${SPENT}` },
+    { trigger: 'auto', instructions: `Keep the plan.\n\n${SPENT}` },
+  ])
+})
+
+test('a draft of the person outlives a compaction', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(90) })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  w.draft = 'half a thought'
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+
+  expect(w.draft).toBe('half a thought')
+})
+
+test('a compaction that is skipped keeps the proposal and its line', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(90), compactionSkip: 'on hold' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+
+  expect(w.draft).toBe('/compact Keep the plan.')
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Proposal: ready for /compact')
+})
+
+test('the hand-over waits while the next message has started a turn', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+  await $.turn.start({ text: 'one', turnId: 't1' })
+  await propose($, 'Keep the plan.')
+  await $.turn.complete(TURN_END)
+  // The message the person had queued starts at once.
+  await clock.advance(20)
+  await $.turn.start({ text: 'two', turnId: 't2' })
+  await clock.advance(1000)
+  expect(w.fills).toEqual([])
+
+  // A subagent's turns are no turns of this conversation: they neither hold it up nor end its turn.
+  await $.turn.complete({ ...TURN_END, turnId: 't9', agentId: 'a1' })
+  await clock.advance(1000)
+  expect(w.fills).toEqual([])
+  await $.turn.complete({ ...TURN_END, turnId: 't2' })
+  await $.turn.start({ text: 'dig', turnId: 't3', agentId: 'a1' })
+  await clock.advance(499)
+  expect(w.fills).toEqual([])
+  await clock.advance(1)
+  expect(w.fills).toEqual(['/compact Keep the plan.'])
+})
+
+test('a turn the person stopped leaves the prompt box to them', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock, 'aborted')
+
+  expect(w.fills).toEqual([])
+  expect(last(w.toasts)).toBe('Ready to compact. Type /compact and press Enter: the saved instructions are used.')
+  const ui = await band($)
+  await ui.press({ key: 'fill' })
+  expect(w.fills).toEqual(['/compact Keep the plan.'])
+  await ui.unmount()
+})
+
+test('a rewind to before the proposal takes it back, its line too, and the nudge comes again', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), calls: ['toolu_0', CALL] })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+
+  // Its size alone does not tell: the context is hardly smaller.
+  w.tokens = at(84)
+  w.calls = []
+  w.draft = 'the message again'
+  await engineFills($, 'the message again')
+  expect(last(w.statuses)).toBe('')
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('\nProposal: none')
+
+  await say($)
+  expect(w.prompts[0]?.context).toEqual([
+    expect.stringContaining('Keep working, and look for a good breakpoint.') as unknown as string,
+  ])
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES })
+  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: SPENT }])
+})
+
+test('a proposal survives a rewind that keeps its call, and a transcript that cannot be read', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  w.tokens = at(82)
+  await engineFills($, 'the message again')
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Proposal: ready for /compact')
+
+  w.isTranscriptBroken = true
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Proposal: ready for /compact')
+})
+
+test('once the limit grows a nudge no longer holds, and what it asked for goes', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: 150_000, limit: 167_000 })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  expect(w.draft).toBe('/compact Keep the plan.')
+
+  // The person switches to a model with a large window: 15% of its point. The model still
+  // reads the nudge above, so it is told.
+  w.limit = LIMIT
+  w.tokens = 150_500
+  await say($)
+  expect(w.prompts[0]?.context).toEqual([
+    '[compact-warning] The earlier note about the context no longer holds: no compaction is due now. Go on as you would without it. If the user has asked for a compaction themselves, their request still stands.',
+  ])
+  expect(w.draft).toBe('')
+  expect(last(w.statuses)).toBe('')
+})
+
+for (const reason of ['clear', 'resume'] as const) {
+  test(`after /${reason} the proposal, its line and the nudge are forgotten`, async ($, on) => {
+    const clock = mock.clock(on)
+    const w = world(on, { tokens: at(90) })
+    await $.session.start(START)
+    await $.tool.call({ tool: 'Bash', command: 'ls' })
+    await propose($, 'Keep the plan.')
+    await endTurn($, clock)
+    await $.session.end({ reason, sessionId: 's1', resume: { id: 's1' } })
+
+    expect(w.draft).toBe('')
+    const report = (await $.command.run(STATUS_COMMAND)).text
+    expect(report).toContain('none sent yet\n')
+    expect(report).toContain('\nProposal: none')
+  })
+}
+
+test('an unattended compaction tells the summary when its instructions are old', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), settings: { isUnattended: true } })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await $.turn.complete(TURN_END)
+  // A report starts a turn before the compaction, and the conversation moves on in it.
+  await $.turn.start({ text: 'report', turnId: 't2' })
+  await clock.advance(500)
+  expect(w.compactions).toEqual([])
+  w.tokens = at(85) + 20_000
+  await $.turn.complete({ ...TURN_END, turnId: 't2' })
+  await clock.advance(500)
+
+  expect(w.compactions.map(each => each.instructions)).toEqual([
+    `Keep the plan.\n\n(These instructions were written about 20k tokens of conversation ago. Where the later conversation differs from them, the later conversation wins.)\n\n${SPENT}`,
+  ])
+})
+
+for (const isUnattended of [false, true]) {
+  const mode = isUnattended ? 'unattended' : 'attended'
+
+  test(`a hand-over that was put off does not come back after the person stops the next turn, ${mode}`, async ($, on) => {
+    const clock = mock.clock(on)
+    const w = world(on, { tokens: at(85), settings: { isUnattended } })
+    await $.session.start(START)
+    await $.turn.start({ text: 'one', turnId: 't1' })
+    await propose($, 'Keep the plan.')
+    await $.turn.complete(TURN_END)
+    await clock.advance(20)
+    await $.turn.start({ text: 'two', turnId: 't2' })
+    await clock.advance(280)
+    await $.turn.complete({ ...TURN_END, turnId: 't2', reason: 'aborted', isAborted: true })
+    await clock.advance(1000)
+
+    expect(w.fills).toEqual([])
+    expect(w.compactions).toEqual([])
+    expect(w.toasts).toEqual(['Ready to compact. Type /compact and press Enter: the saved instructions are used.'])
+  })
+
+  test(`nothing is handed over while a compaction runs, ${mode}`, async ($, on) => {
+    const clock = mock.clock(on)
+    const w = world(on, { tokens: at(85), settings: { isUnattended } })
+    await $.session.start(START)
+    await propose($, 'Keep the plan.')
+    await $.turn.complete(TURN_END)
+
+    // The person's /compact was queued: it starts as the turn ends, and takes a while.
+    let release = () => {}
+    w.compactionHold = new Promise(done => {
+      release = done
+    })
+    const running = $.session.compact({ trigger: 'manual', messages: MESSAGES })
+    await clock.advance(1000)
+    expect(w.fills).toEqual([])
+    expect(w.toasts).toEqual([])
+    release()
+    await running
+    await clock.advance(1000)
+
+    expect(w.fills).toEqual([])
+    expect(w.compactions.map(each => each.trigger)).toEqual(['manual'])
+    expect(w.prompts).toEqual([])
+  })
+}
+
+test('a turn whose end is heard after the next one began does not hand over into it', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+  await $.turn.start({ text: 'one', turnId: 't1' })
+  await propose($, 'Keep the plan.')
+  await $.turn.start({ text: 'two', turnId: 't2' })
+  await $.turn.complete(TURN_END)
+  await clock.advance(1000)
+
+  expect(w.fills).toEqual([])
+})
+
+test('a compaction the person cancels leaves the proposal, and the prompt box to them', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), compactionError: 'Request was aborted.' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await $.turn.complete(TURN_END)
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES }).catch(() => undefined)
+  await clock.advance(1000)
+
+  expect(w.fills).toEqual([])
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Proposal: ready for /compact\nKeep the plan.')
+})
+
+test('an unattended compaction that fails is offered to the person, and tried again at the end of the next turn', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), settings: { isUnattended: true }, compactionError: 'Connection error.' })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  expect(last(w.toasts)).toBe('Ready to compact. Type /compact and press Enter: the saved instructions are used.')
+  expect(w.fills).toEqual([])
+
+  // A report of a subagent starts and ends a turn.
+  w.compactionError = undefined
+  await endTurn($, clock)
+  expect(w.compactions.length).toBe(1)
+})
+
+test('the request of now holds for the turn that its prompt starts, and no longer', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(21) })
+  await $.session.start(START)
+  const asked = 'The compact-warning plugin sent a message:\n[compact-warning] The user ran /compact-warning now: they want to compact'
+
+  // Claude answers in words, and the person lets it go. A later call is nobody's request.
+  await $.turn.start({ text: asked, turnId: 't1' })
+  await $.turn.complete(TURN_END)
+  await $.turn.start({ text: 'never mind', turnId: 't2' })
+  expect((await propose($, 'Keep the plan.')).deny).toMatch(/^Not stored/)
+  await $.turn.complete({ ...TURN_END, turnId: 't2' })
+
+  await $.turn.start({ text: asked, turnId: 't3' })
+  expect(String((await propose($, 'Keep the plan.')).result)).toContain('Stored.')
+  await $.turn.complete({ ...TURN_END, turnId: 't3' })
+  await clock.advance(500)
+  expect(w.fills).toEqual(['/compact Keep the plan.'])
+
+  // Asked again, the person gets a new offer, in place of the old line.
+  await $.turn.start({ text: asked, turnId: 't4' })
+  await propose($, 'Keep the new plan.')
+  await $.turn.complete({ ...TURN_END, turnId: 't4' })
+  await clock.advance(500)
+  expect(w.draft).toBe('/compact Keep the new plan.')
+  expect(w.toasts.length).toBe(2)
+})
+
+test('settings that cannot be read take no proposal back', async ($, on) => {
+  mock.clock(on)
+  const w = world(on, { tokens: 260_000, settings: { warn: tokens(250_000), stop: tokens(300_000) } })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+
+  // The next reading of the store fails, and the defaults hold for a while: 260k is far under them.
+  w.isStoreBroken = true
+  await $.command.run(STATUS_COMMAND)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  w.isStoreBroken = false
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Keep the plan.')
+})
+
+test('a call that the transcript does not list is offered all the same', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), calls: ['toolu_script'] })
+  await $.session.start(START)
+  // Made inside a script, the call has an id of its own.
+  await propose($, 'Keep the plan.', { tool_use_id: 'toolu_inner' })
+  w.tokens = at(85) + 900
+  await endTurn($, clock)
+
+  expect(w.fills).toEqual(['/compact Keep the plan.'])
+})
+
+test('a rewind is noticed at the next step, whichever comes first', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+  const rewind = async (): Promise<void> => {
+    w.calls = [CALL]
+    w.draft = ''
+    await propose($, 'Keep the plan.', ASKED)
+    await endTurn($, clock)
+    expect(last(w.statuses)).toContain('/compact ready')
+    w.draft = ''
+    w.calls = []
+  }
+
+  // The person's /compact: it gets no instructions from before.
+  await rewind()
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES })
+  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: SPENT }])
+
+  // The report.
+  await rewind()
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('\nProposal: none')
+
+  // A prompt.
+  await rewind()
+  await say($)
+  expect(last(w.statuses)).not.toContain('/compact ready')
+
+  // The button of the row.
+  await rewind()
+  const fills = w.fills.length
+  const ui = await band($)
+  await ui.press({ key: 'fill' })
+  await ui.unmount()
+  expect(w.fills.length).toBe(fills)
+  expect(last(w.statuses)).not.toContain('/compact ready')
+})
+
+test('a rewind in the moment before the hand-over leaves nothing to hand over', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await $.turn.complete(TURN_END)
+  w.calls = []
+  await clock.advance(500)
+
+  expect(w.fills).toEqual([])
+  expect(w.toasts).toEqual([])
+})
+
+test('what the person asked for stays when the context is far under the nudges', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: 150_000, limit: 167_000 })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  // They ask for the one a nudge brought up. Then the limit grows.
+  await $.command.run(NOW_COMMAND)
+  w.limit = LIMIT
+  await $.command.run(STATUS_COMMAND)
+  await say($)
+  expect(w.draft).toBe('/compact Keep the plan.')
+
+  // Renewed by the model, it is still theirs.
+  await propose($, 'Keep the new plan.')
+  await say($)
+  expect(w.draft).toBe('/compact Keep the new plan.')
+})
+
+test('unattended, a proposal that is renewed after an offer compacts at the end of the turn', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), settings: { isUnattended: true } })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  // Offered to the person, who then walks away.
+  await $.command.run(NOW_COMMAND)
+  const renewed = await propose($, 'Keep the new plan.')
+  expect(String(renewed.result)).toContain('End your turn now. The mod compacts the conversation')
+  await endTurn($, clock)
+
+  expect(w.compactions).toEqual([{ trigger: 'plugin', instructions: `Keep the new plan.\n\n${SPENT}` }])
+})
+
+test('a subagent that was asked can answer when its size cannot be read, and one that did not answer is told no more', async ($, on) => {
+  const w = world(on, { tokens: at(10), agents: [worker('a1', 920_000), worker('a2', 920_000)] })
+  await $.session.start(START)
+  await workerCall($, 'a1')
+  await workerCall($, 'a2')
+  w.isAgentListBroken = true
+  const late = await $.tool.call({ tool: TOOL, instructions: 'Keep the task.', agentId: 'a1' } as never)
+  expect(String(late.result)).toMatch(/^Stored\. Keep working/)
+
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a2' })
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: SPENT }])
+})
+
+test('with nobody at the prompt the model is not told to end its turn for the user', async ($, on) => {
+  const w = world(on, { tokens: at(89) })
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  const ran = await $.tool.call({ tool: 'Bash', command: 'ls' })
+  const stored = await propose($, 'Keep the plan.')
+
+  expect(w.fills).toEqual([])
+  expect(`${ran.context?.[0]}\n${String(stored.result)}`).not.toMatch(/and end your turn|End your turn now|the user presses Enter/)
+})
+
+test('one failed reading does not stand once readings work again', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  w.isUsageBroken = true
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect(last(w.statuses)).toContain('error in tool.call:')
+
+  w.isUsageBroken = false
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  const report = (await $.command.run(STATUS_COMMAND)).text
+  expect([last(w.statuses), report?.split('\n')[0]]).toEqual(['', 'Health: working'])
+})
+
+test('a rewind that takes the nudge out of the conversation lets it come again', async ($, on) => {
+  const w = world(on, { tokens: at(88), calls: ['toolu_0'] })
+  await $.session.start(START)
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.[0]).toContain('Stop at the next breakpoint')
+
+  // No proposal was stored. The person rewinds to before the nudge.
+  w.calls = []
+  w.tokens = at(79)
+  w.draft = 'the message again'
+  await engineFills($, 'the message again')
+  await say($)
+  const line = last(w.statuses)
+  w.tokens = at(89)
+  const again = (await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []
+  expect([line, again.length]).toEqual(['', 1])
+})
+
+test('a nudge that is moved later stands down, and comes at its new place', async ($, on) => {
+  const w = world(on, { tokens: at(88) })
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.command.run({ ...STATUS_COMMAND, args: 'warn 94%' })
+  await $.command.run({ ...STATUS_COMMAND, args: 'stop 96%' })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  const line = last(w.statuses)
+
+  w.tokens = at(96)
+  const again = (await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []
+  expect([line, again.length]).toEqual(['', 1])
+})
+
+test('the model is not told of an auto-compaction that was just turned off', async ($, on) => {
+  const w = world(on, { tokens: at(70) })
+  await $.session.start(START)
+  w.limit = undefined
+  w.tokens = at(81)
+  const ran = await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect(ran.context?.[0] ?? '').not.toContain('the point where auto-compaction fires')
+})
+
+test('a limit that was lowered is noticed before it is reached', async ($, on) => {
+  const w = world(on, { tokens: 300_000 })
+  await $.session.start(START)
+  // CLAUDE_CODE_AUTO_COMPACT_WINDOW or autoCompactWindow in the settings: 400k.
+  w.limit = 367_000
+  w.tokens = 340_000
+  await say($)
+  expect(w.prompts[0]?.context[0]).toContain('The context is at 92% of the point')
+})
+
+test('unattended turned on while a proposal waits compacts at the end of the next turn', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(89) })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  await $.command.run({ ...STATUS_COMMAND, args: 'unattended on' })
+  await endTurn($, clock)
+  expect(w.compactions.length).toBe(1)
+})
+
+test('unattended, a proposal whose turn died on an API error compacts at the end of the next turn', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(89), settings: { isUnattended: true } })
+  await $.session.start(START)
+  expect(String((await propose($, 'Keep the plan.')).result)).toContain('The mod compacts the conversation')
+  await $.turn.complete({ ...TURN_END, reason: 'error' })
+  await clock.advance(500)
+  await endTurn($, clock)
+  expect(w.compactions.length).toBe(1)
+})
+
+test('with auto-compaction off the tool promises no automatic compaction', async ($, on) => {
+  world(on, { tokens: 890_000, limit: undefined })
+  await $.session.start(START)
+  expect(String((await propose($, 'Keep the plan.')).result)).not.toContain('automatic compaction')
+})
+
+test('the row and the status line give the same age', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  w.tokens = at(85) + 9000
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  const ui = await band($)
+  const hint = await ui.find({ type: 'Text', text: /^ Run \/compact/ })
+  await ui.unmount()
+  expect(last(w.statuses)).toContain('saved 9k tokens ago')
+  expect(hint?.text).toContain('saved 9k tokens ago')
+})
+
+test('a subagent that did not answer is asked again once a larger limit fills', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(10), limit: 367_000, agents: [worker('a1', 330_000)] })
+  await $.session.start(START)
+  await workerCall($, 'a1')
+  await workerCall($, 'a1')
+  const asked = w.sends.length
+  w.limit = LIMIT
+  await clock.advance(6 * 60 * 1000)
+  await $.command.run(STATUS_COMMAND)
+  await workerCall($, 'a1')
+  w.agents = [worker('a1', 930_000)]
+  await workerCall($, 'a1')
+  expect([asked, w.sends.length]).toEqual([2, 3])
+})
+
+test('the green line does not stand beside an error', async ($, on) => {
+  mock.clock(on)
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  w.isUsageBroken = true
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect(last(w.statuses)).toContain('error in tool.call:')
+  expect(await greenLine($)).toBeUndefined()
+})
+
+test('the row does not offer a compaction that is running', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(89) })
+  let finish: () => void = () => undefined
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  w.draft = ''
+  w.compactionHold = new Promise<void>(resolve => {
+    finish = resolve
+  })
+  // Enter on the line.
+  const running = $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'Keep the plan.' })
+  await clock.advance(1000)
+  const ui = await band($)
+  const row = await ui.find({ type: 'Text', text: /Ready to compact/ })
+  await ui.unmount()
+  const line = last(w.statuses)
+  finish()
+  await running
+  expect(row?.text).toBeUndefined()
+  expect(line).toBe('')
+})
+
+test('a reload in the middle of a compaction does not hold back later offers', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(89) })
+  await $.session.start(START)
+  // The reload takes the hook that would have noted the end of this compaction.
+  w.compactionHold = new Promise<void>(() => undefined)
+  void $.session.compact({ trigger: 'manual', messages: MESSAGES })
+  await clock.advance(100)
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+
+  expect(w.fills).toEqual(['/compact Keep the plan.'])
+})
+
+test('the open settings pane follows a change made by the command', async ($, on) => {
+  mock.clock(on)
+  world(on, { tokens: at(12) })
+  await $.session.start(START)
+  await $.command.run({ ...STATUS_COMMAND, args: 'settings' })
+  const ui = await $.ui.mount({
+    plugin: 'compact-warning',
+    component: 'Pane',
+    requestId: 'compact-warning-settings',
+    surface: 'terminal',
+    props: { bodyColumns: 100 },
+  } as never)
+  await $.command.run({ ...STATUS_COMMAND, args: 'stop 70%' })
+  const shown = JSON.stringify(await (ui as { findAll: (q: object) => Promise<unknown[]> }).findAll({ type: 'Input' }))
+  expect(shown).toContain('70%')
+})
+
+/** A conversation that holds a note of the mod's from before. */
+const NOTED: SessionMessage[] = [
+  { role: 'user', text: '[compact-warning] A compaction proposal is stored: call propose_compact again if the state changes.', toolUses: [] },
+]
+
+test('after claude --resume the first compaction still says that the old notes are over', async ($, on) => {
+  const w = world(on, { tokens: undefined })
+  await $.session.start(START)
+  // Claude Code compacts a resumed conversation before its first message, or the person types /compact.
+  await $.session.compact({ trigger: 'auto', messages: NOTED })
+  expect(w.compactions[0]?.instructions ?? '').toContain(SPENT)
+})
+
+test('a nudge taken back by a larger limit is still in the conversation when it is compacted', async ($, on) => {
+  const w = world(on, { tokens: 150_000, limit: 167_000 })
+  await $.session.start(START)
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.[0]).toContain('Stop at the next breakpoint')
+  w.limit = LIMIT
+  await $.command.run(STATUS_COMMAND)
+  const next = (await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []
+  await $.session.compact({ trigger: 'auto', messages: NOTED })
+  // The model is told that the nudge is off, and the summary that the notes are over.
+  expect([next.length, w.compactions[0]?.instructions]).toEqual([1, SPENT])
+})
+
+test('a nudge on a prompt that a hook dropped comes again with the next one', async ($, on) => {
+  const w = world(on, { tokens: at(81), isPromptDropped: true })
+  await $.session.start(START)
+  await say($)
+  expect(w.prompts).toEqual([])
+  w.isPromptDropped = false
+  await say($)
+  expect(w.prompts[0]?.context[0]).toContain('look for a good breakpoint')
+
+  // It is given once: the context grows with it.
+  w.tokens = at(81) + 500
+  await say($)
+  expect(w.prompts[1]?.context).toEqual([])
+})
+
+test('nobody at the prompt is handed nothing, also with unattended on, and a drawing surface counts as somebody', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(85), settings: { isUnattended: true } })
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  expect([w.fills, w.toasts, w.compactions]).toEqual([[], [], []])
+
+  // An app that draws the session has attached.
+  w.surfaces = ['desktop']
+  expect(String((await propose($, 'Keep the plan.')).result)).toContain('The mod compacts the conversation')
+  await endTurn($, clock)
+  expect(w.compactions.length).toBe(1)
+})
+
+test('with nobody at the prompt and auto-compaction off the model is not disturbed', async ($, on) => {
+  world(on, { tokens: 890_000, limit: undefined })
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []).toEqual([])
+})
+
+test('a call right after a rewind is refused, also when no prompt of the person came between', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(21) })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.', ASKED)
+  await endTurn($, clock)
+  // A skill that the person typed starts the next turn: such a prompt carries no notes.
+  w.calls = []
+  expect((await propose($, 'Keep the plan.', { tool_use_id: 'toolu_2' })).deny).toMatch(/^Not stored/)
+})
+
+test('a proposal that an older version took far below the nudges goes at the next step', async ($, on) => {
+  const clock = mock.clock(on)
+  // As one real session held it after an update: taken at 21%, offered, and 301k tokens old.
+  // At 56% the context is within the margin of the first nudge, which was never given.
+  const w = world(on, { tokens: at(56), settings: { warn: percent(60) } })
+  const old = { instructions: 'Keep the plan.', tokens: 211_000, isHandedOver: true }
+  let isSeeding = true
+  on('state.set', { plugin: 'compact-warning', key: 'proposal' }, (_, e, next) =>
+    next(isSeeding ? { ...e, value: old as never } : e),
+  )
+  await propose($, 'Keep the plan.', ASKED)
+  isSeeding = false
+  // The reload.
+  await $.session.start(START)
+  expect(last(w.statuses)).toBe('context at 56% of auto-compact · /compact ready, saved 331k tokens ago')
+
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect(last(w.statuses)).toBe('')
+  await endTurn($, clock)
+  expect(w.fills).toEqual([])
+  expect(w.toasts).toEqual([])
+})
+
+/** The mod's notes on each prompt, in a word each. */
+const noteWord = (text: string): string =>
+  /no longer holds/.test(text) ? 'OFF' : /proposal from earlier/.test(text) ? 'STALE' : /Stop at/.test(text) ? 'stop' : 'warn'
+const notes = (w: World) => w.prompts.map(each => each.context.map(noteWord))
+const kind = (ran: { context?: readonly string[] }) => (ran.context ?? []).map(noteWord)
+const bash = ($: Engine) => $.tool.call({ tool: 'Bash', command: 'ls' })
+const NOW_TEXT = 'The compact-warning plugin sent a message:\n[compact-warning] The user ran /compact-warning now: they want to compact'
+
+test('messages that the person queues during one step bring the nudge once', async ($, on) => {
+  const w = world(on, { tokens: at(81) })
+  await $.session.start(START)
+  await $.turn.start({ text: 'zero', turnId: 't0' })
+
+  for (const words of ['one', 'two', 'three']) {
+    await say($, words)
+  }
+
+  expect([notes(w), w.toasts.length]).toEqual([[['warn'], [], []], 1])
+})
+
+test('a context that is a little smaller at each prompt is not nudged again', async ($, on) => {
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+
+  for (const size of [85, 84.7, 84.4, 84.1]) {
+    w.tokens = at(size)
+    await say($)
+  }
+
+  expect([notes(w), w.toasts.length]).toEqual([[['warn'], [], [], []], 1])
+})
+
+test('a completion that the person accepts during a turn takes no nudge back', async ($, on) => {
+  const w = world(on, { tokens: at(81) })
+  await $.session.start(START)
+  await say($)
+  await $.turn.start({ text: 'go on', turnId: 't1' })
+  await engineFills($, 'a completion')
+  const line = last(w.statuses)
+  w.tokens = at(81) + 3000
+  expect([line, kind(await bash($)), w.toasts.length]).toEqual(['context at 81% of auto-compact · looking for a breakpoint', [], 1])
+})
+
+test('a nudge that stood down to the first one is told once', async ($, on) => {
+  const w = world(on, { tokens: at(88) })
+  await $.session.start(START)
+  await say($)
+  w.tokens = at(82)
+  const down = kind(await bash($))
+  w.tokens = at(82) + 2000
+  await say($)
+  expect([down, notes(w)]).toEqual([['warn'], [['stop'], []]])
+})
+
+test('on a small window a swing of 9k tokens takes neither the nudge nor the proposal back', async ($, on) => {
+  const w = world(on, { tokens: 124_100, limit: 167_000 })
+  await $.session.start(START)
+  const seen: string[] = []
+  for (let turn = 0; turn < 3; turn += 1) {
+    w.tokens = 124_100
+    seen.push(...kind(await bash($)))
+    await propose($, 'Keep the plan.')
+    w.tokens = 115_000
+    seen.push(...kind(await bash($)))
+  }
+  const report = (await $.command.run(STATUS_COMMAND)).text ?? ''
+  expect([seen, w.toasts.length, report.includes('Proposal: none')]).toEqual([['warn'], 1, false])
+})
+
+test('in the turn of now the model does not read that no compaction is due', async ($, on) => {
+  const w = world(on, { tokens: 150_000, limit: 167_000 })
+  await $.session.start(START)
+  await bash($)
+  w.limit = LIMIT
+  await $.command.run(STATUS_COMMAND)
+  await $.turn.start({ text: NOW_TEXT, turnId: 't1' })
+  expect(kind(await bash($))).toEqual([])
+})
+
+test('after an automatic compaction in the turn of now a call is refused', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(95) })
+  await $.session.start(START)
+  await $.turn.start({ text: NOW_TEXT, turnId: 't1' })
+  await propose($, 'Keep the plan.')
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+  w.tokens = at(5)
+  const again = await propose($, 'Keep the plan.', { tool_use_id: 'toolu_2' })
+  w.calls = ['toolu_2']
+  await endTurn($, clock)
+  expect([again.deny?.slice(0, 11), w.fills]).toEqual(['Not stored:', []])
+})
+
+test('an agent list that stays broken gives one toast', async ($, on) => {
+  const w = world(on, { tokens: at(10), agents: [worker('a1', 950_000)], isAgentListBroken: true })
+  await $.session.start(START)
+
+  for (let i = 0; i < 4; i += 1) {
+    await workerCall($, 'a1')
+    await bash($)
+  }
+
+  expect(w.toasts.length).toBe(1)
+})
+
+test('a size that stays unreadable gives one toast at the ends of turns', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(10) })
+  await $.session.start(START)
+  w.isUsageBroken = true
+
+  for (let i = 0; i < 4; i += 1) {
+    await endTurn($, clock)
+  }
+
+  expect(w.toasts.length).toBe(1)
+})
+
+test('a rewind to a point that is larger than the size at the call takes the proposal back', async ($, on) => {
+  const clock = mock.clock(on)
+  // The turn before ended at 86%. Its thinking left with the next prompt, so the call was made at 85%.
+  const w = world(on, { tokens: at(85) })
+  await $.session.start(START)
+  await propose($, 'Keep the plan.')
+  await endTurn($, clock)
+  w.tokens = at(86)
+  w.calls = []
+  await engineFills($, 'the message again')
+  expect((await $.command.run(STATUS_COMMAND)).text).toContain('Proposal: none')
+})
+
+test('the result and the error of a compaction pass, also when the mod fails after it', async ($, on) => {
+  const w = world(on, { tokens: at(85), compactionError: 'Request was aborted.' })
+  await $.session.start(START)
+  w.isUsageBroken = true
+  await expect($.session.compact({ trigger: 'manual', messages: MESSAGES })).rejects.toThrow('no implementation for session.compact')
+  w.compactionError = undefined
+  w.compactionSkip = 'on hold'
+  expect(await $.session.compact({ trigger: 'manual', messages: MESSAGES })).toEqual({ skip: 'on hold' })
+  w.compactionSkip = undefined
+  expect((await $.session.compact({ trigger: 'manual', messages: MESSAGES })).messages).toEqual(MESSAGES)
+})
+
+test('the first report after a command that failed says that it works', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  w.isUsageBroken = true
+  await $.command.run(STATUS_COMMAND)
+  w.isUsageBroken = false
+  expect((await $.command.run(STATUS_COMMAND)).text).toMatch(/^Health: working/)
+})
+
+test('parallel calls while the size is unreadable give one toast', async ($, on) => {
+  const w = world(on, { tokens: at(12) })
+  await $.session.start(START)
+  w.isUsageBroken = true
+
+  for (let i = 0; i < 4; i += 1) {
+    await Promise.all([bash($), bash($), bash($)])
+  }
+
+  expect(w.toasts.length).toBe(1)
+})
+
+test('a valid proposal stays when the context is a little under the nudge that a prompt carried', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { tokens: at(80.2) })
+  await $.session.start(START)
+  await say($)
+  await $.turn.start({ text: 'go on', turnId: 't1' })
+  await propose($, 'Keep the plan.')
+  await $.turn.complete(TURN_END)
+  await clock.advance(500)
+  const line = w.draft
+  w.tokens = at(79.8)
+  await say($, 'and the tests')
+  expect([line, w.draft]).toEqual(['/compact Keep the plan.', '/compact Keep the plan.'])
 })

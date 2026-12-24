@@ -17,13 +17,17 @@ summary only has to send the session back to it.
 A good breakpoint: a verified piece of work is committed, no command is half-run, and no
 answer from a subagent or a background task is about to arrive.
 
+**Without a nudge or a request, call nothing.** A nudge holds until the next compaction. If a
+summary says to call the tool again, that is over.
+
 ## At the breakpoint
 
 1. Write the state where the project keeps it: its status document, a commit. Never only in
    a scratch folder. If the project has no such place, create none: let the instructions
    say what state the summary must keep.
 2. Call `mcp__compact-warning__propose_compact` with the instructions for the summary. Load
-   the tool with ToolSearch first if its schema is not loaded.
+   the tool with ToolSearch first if its schema is not loaded. Set `isRequestedByUser` to
+   true only when the user asked for the compaction.
 3. End your turn with one or two lines. The mod puts `/compact <instructions>` in the prompt
    box, and the user presses Enter. If nobody is there, the automatic compaction uses the
    same instructions.

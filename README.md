@@ -47,12 +47,19 @@ background task is about to report.
 
 - **Each nudge is sent once.** It travels with a tool result or a prompt, so it reaches
   Claude in the middle of a long turn.
+- **A compaction is offered only when there is a reason:** a nudge, or you asked. Ask with
+  [`/compact-warning now`](#compact-now) or in your own words.
 - **A draft you are typing stays.** Run `/compact` when you are ready: the saved
   instructions apply.
-- **If you keep working, the proposal waits.** Claude renews it when the state changes. A
-  compaction that uses an old proposal tells the summary that the later conversation wins.
+- **If you keep working, the proposal waits.** Claude renews it when the state changes, and a
+  line that is still in your prompt box changes with it. A compaction that uses an old
+  proposal tells the summary that the later conversation wins.
+- **A proposal goes when its state does:** after a compaction, a `/clear`, or a rewind to
+  before it.
 - **Work that is still running is named.** If a subagent or a background task has not
   finished, Claude is told, so that its instructions can say what to do with the report.
+- **With nobody at the prompt,** as in `claude -p`, Claude stores its instructions and keeps
+  working. The automatic compaction uses them.
 - **Claude is told to create no new files.** If your project has no place for the state,
   the instructions carry it.
 

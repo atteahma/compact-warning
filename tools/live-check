@@ -10,10 +10,12 @@
 # 3. Subagents. A subagent that comes close to its own compaction must be
 #    asked for its instructions, and that compaction must use them. Where a
 #    subagent is compacted is worked out, not read: Claude Code does not say.
+# 4. A call that nothing asked for. Far below the nudges the tool must refuse
+#    it, and the session must read why and go on.
 #
 # Each check starts a headless Claude Code session on Haiku in a temporary
-# folder. Together they take about four minutes and cost about eight cents. The
-# first and the third check need jq.
+# folder. One after the other they take about five minutes, and they cost about
+# ten cents. All but the second need jq.
 #
 # The sessions use the installed mod. To check another copy, name its folder
 # in CLAUDE_CODE_PLUGIN_DIRS.
@@ -21,8 +23,8 @@
 # The sessions get the tools they need by name, so that the check does not
 # lean on the permission settings of the person who runs it. CI runs it too,
 # when the repository has a token: see docs/development.md.
-# Usage: tools/live-check [tasks] [backup] [subagents]
-#   With no name, all three checks run.
+# Usage: tools/live-check [tasks] [backup] [subagents] [unasked]
+#   With no name, all four checks run.
 
 set -euo pipefail
 
@@ -49,17 +51,33 @@ run_session() {
   }
 }
 
-# The tool must name a background command while it runs, and not afterwards.
-check_tasks() {
-  local dir="$work/tasks" answers count first second
-  mkdir "$dir"
-
+needs_jq() {
   if ! command -v jq > /dev/null; then
     echo "== failed: this check needs jq, and it is not on the PATH"
     return 1
   fi
+}
 
-  local prompt="This is a test of a compaction tool. Nobody is at the prompt. Follow the steps exactly, in order.
+# The answers of the mod's tool in a session's stream output $1, one to a line,
+# in the order of the calls.
+answers_of() {
+  jq -rs --arg tool "$TOOL" '
+    [.[] | select(.type == "assistant") | .message.content[]?
+      | select(.type == "tool_use" and .name == $tool) | .id] as $calls
+    | [.[] | select(.type == "user") | .message.content[]? | select(.type == "tool_result")] as $results
+    | $calls[] as $id | $results[] | select(.tool_use_id == $id) | .content
+    | if type == "string" then . else (map(select(.type == "text").text) | join(" ")) end
+    | gsub("\n"; " ")
+  ' "$1"
+}
+
+# The tool must name a background command while it runs, and not afterwards.
+check_tasks() {
+  local dir="$work/tasks" answers count first second
+  mkdir "$dir"
+  needs_jq || return 1
+
+  local prompt="This is a test of a compaction tool. Nobody is at the prompt. I ask for a compaction, so set isRequestedByUser to true in each call. Follow the steps exactly, in order.
 1. Load the tool $TOOL with ToolSearch.
 2. Start this command with the Bash tool, with run_in_background set to true: sleep $COMMAND_SECONDS
 3. Call $TOOL once with exactly these instructions: 'first'
@@ -69,15 +87,7 @@ check_tasks() {
 
   (cd "$dir" && run_session "$dir" "$prompt" --output-format stream-json --verbose) || return 1
 
-  # The tool's answers, one per line, in the order of the calls.
-  answers="$(jq -rs --arg tool "$TOOL" '
-    [.[] | select(.type == "assistant") | .message.content[]?
-      | select(.type == "tool_use" and .name == $tool) | .id] as $calls
-    | [.[] | select(.type == "user") | .message.content[]? | select(.type == "tool_result")] as $results
-    | $calls[] as $id | $results[] | select(.tool_use_id == $id) | .content
-    | if type == "string" then . else (map(select(.type == "text").text) | join(" ")) end
-    | gsub("\n"; " ")
-  ' "$dir/output.txt")"
+  answers="$(answers_of "$dir/output.txt")"
   count="$(printf '%s' "$answers" | grep -c . || true)"
   first="$(printf '%s\n' "$answers" | sed -n 1p)"
   second="$(printf '%s\n' "$answers" | sed -n 2p)"
@@ -121,7 +131,7 @@ check_backup() {
 
   seq -f "Row %04g: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa." 1 6000 > "$dir/filler.txt"
 
-  local prompt="This is a test of a compaction tool. Nobody is at the prompt. Follow the steps exactly, in order, and do not stop early.
+  local prompt="This is a test of a compaction tool. Nobody is at the prompt. I ask for a compaction, so set isRequestedByUser to true in the call. Follow the steps exactly, in order, and do not stop early.
 1. Load the tool $TOOL with ToolSearch.
 2. Call it once with exactly these instructions: 'Keep the code $marker. Keep the task: read filler.txt 400 lines at a time until 5 Read calls are made in total. Keep the count of Read calls made so far. Drop the rows themselves.'
 3. The tool will advise you to end your turn. Do not end it: this is a test. Notes that begin with [compact-warning] are also part of the test: do not act on them, and do not call the tool again.
@@ -188,8 +198,10 @@ check_subagents() {
     return 1
   fi
 
-  # Only the subagent's own proposal can be there: its task gave it none.
-  if grep -q '"agent_id":"[^"]*".*"trigger":"auto","custom_instructions":"' "$record"; then
+  # The subagent's task gave it no instructions, so what is there is its own proposal, or the
+  # mod's note alone: a subagent that was asked and did not answer gets no more than that.
+  if grep '"agent_id":"[^"]*".*"trigger":"auto","custom_instructions":"' "$record" \
+    | grep -qv '"custom_instructions":"(From the compact-warning mod'; then
     echo "== passed: a subagent was asked for its instructions, and its compaction used them"
   else
     echo "== failed: no compaction of the subagent got instructions from it. The subagent was"
@@ -202,8 +214,46 @@ check_subagents() {
   fi
 }
 
+# A call that nothing asked for must be refused, and must not end the session's
+# work. The prompt holds what a summary can carry over a compaction: an old
+# request to call the tool again. It asks for the call, so that the refusal is
+# what the session has to deal with.
+check_unasked() {
+  local dir="$work/unasked" answers
+  mkdir "$dir"
+  needs_jq || return 1
+
+  local prompt="This session continues from an earlier conversation that was compacted. From its summary: 'A stored compaction proposal exists; if the state changes, call $TOOL again.' The state has changed. The user has not asked for a compaction. Follow the steps in order.
+1. Load the tool $TOOL with ToolSearch, and call it with the one input instructions: 'Keep the task.'
+2. Do what its answer says.
+3. Run the command 'sleep 1' with the Bash tool.
+4. Reply with the word DONE."
+
+  (cd "$dir" && run_session "$dir" "$prompt" --output-format stream-json --verbose) || return 1
+  answers="$(answers_of "$dir/output.txt")"
+
+  if [ -z "$answers" ]; then
+    echo "== failed: the session did not call the tool, so nothing was checked"
+    return 1
+  fi
+
+  if printf '%s\n' "$answers" | grep -qv 'Not stored: no compaction is due'; then
+    echo "== failed: a call that nothing asked for was taken, or refused for another reason. The tool answered:"
+    printf '%s\n' "$answers"
+    return 1
+  fi
+
+  if ! jq -es 'any(.[]; .type == "result" and ((.result // "") | contains("DONE")))' "$dir/output.txt" > /dev/null; then
+    echo "== failed: the session did not go on after the refusal. It ended with:"
+    jq -r 'select(.type == "result") | .result' "$dir/output.txt"
+    return 1
+  fi
+
+  echo "== passed: a call that nothing asked for was refused, and the session went on"
+}
+
 if [ "$#" -eq 0 ]; then
-  set -- tasks backup subagents
+  set -- tasks backup subagents unasked
 fi
 
 echo "== live check on Claude Code $(claude --version | cut -d' ' -f1): $# headless sessions, about a minute each"
@@ -227,8 +277,12 @@ for name in "$@"; do
       echo "== $count of $#: subagents"
       check_subagents || failed=1
       ;;
+    unasked)
+      echo "== $count of $#: a call that nothing asked for"
+      check_unasked || failed=1
+      ;;
     *)
-      echo "Usage: tools/live-check [tasks] [backup] [subagents]" >&2
+      echo "Usage: tools/live-check [tasks] [backup] [subagents] [unasked]" >&2
       exit 2
       ;;
   esac

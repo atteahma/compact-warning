@@ -24,7 +24,7 @@ then writes its API types to `.claude-plugin/types/`.
 | Script | What it does | Cost |
 |---|---|---|
 | `tools/check` | Runs `claude plugin validate --strict`, which also checks the types, and the tests. It needs no login. | A few seconds, free |
-| `tools/live-check` | Runs three headless Haiku sessions. The first starts a background command and proposes twice: the tool must name the command while it runs, and not after it ended. The second proposes a compaction, then reads a large file until Claude Code compacts by itself: that compaction must receive the proposal. The third starts a subagent that reads until Claude Code compacts it: the subagent must be asked for its instructions, and its compaction must receive them. It needs a login. `tools/live-check subagents` runs one check alone. | About four minutes, about eight cents |
+| `tools/live-check` | Runs four headless Haiku sessions. The first starts a background command and proposes twice: the tool must name the command while it runs, and not after it ended. The second proposes a compaction, then reads a large file until Claude Code compacts by itself: that compaction must receive the proposal. The third starts a subagent that reads until Claude Code compacts it: the subagent must be asked for its instructions, and its compaction must receive them. The fourth calls the tool with no reason, as an old summary can make a session do: the tool must refuse, and the session must go on. It needs a login. `tools/live-check subagents` runs one check alone. | About five minutes, about ten cents |
 | `tools/version-guard <commit>` | Fails when the mod's code changed since that commit and its version did not. | Free |
 
 - **`tools/check` after every change.** The tests run against stand-ins, so they are fast.
@@ -70,8 +70,8 @@ gh secret set CLAUDE_CODE_OAUTH_TOKEN
 
 The first command makes a long-lived token for a Claude subscription. The second asks for
 it and stores it as the secret. Without the secret the job says that it did not run, and
-passes. Each run costs what three short Haiku sessions cost, against that subscription:
-about eight cents at API prices.
+passes. Each run costs what four short Haiku sessions cost, against that subscription:
+about ten cents at API prices.
 
 **The schedule can stop.** In a public repository, GitHub turns scheduled workflows off
 after 60 days without activity in the repository. Its docs give the reason: "to prevent
@@ -126,6 +126,81 @@ until each person turns it on, the install command has no flag for it, and
   `plugins/known_marketplaces.json`. The settings win. A copy that Claude Code reads from a
   folder gets no such line.
 
+## When a proposal is taken, and when it goes
+
+A proposal needs a reason, and it is kept only while it can still be used. Until 0.7.0 the
+mod checked neither. It took any call of its tool, so a call in an almost empty context
+offered a compaction ([issue 1](https://github.com/atteahma/compact-warning/issues/1)).
+
+**What brings a call about without a reason.** The mod's notes stand in the conversation, so
+a summary can carry them over a compaction. A note that said "if this turn changes the
+state, call the tool again" became the standing order "if the state changes, call it again".
+Of ten real compactions with such a note before them, four summaries kept the order, and two
+of those led to a call. So three things hold together:
+
+- **The tool refuses a call without a reason** (`isDue`). It takes one while a nudge stands,
+  after `/compact-warning now`, when the model says that the person asked
+  (`isRequestedByUser`), and while a proposal waits, which the call then renews. The refusal
+  says that an earlier note, or a summary that repeats it, no longer holds.
+- **A note says how long it holds.** `STALE_NOTE` is for its turn only.
+- **Every summary is told that the notes are over** (`NOTES_ARE_SPENT`). That is added to
+  typed instructions too: their words stay. The mod cannot tell whether the conversation
+  holds a note, because it can come from before a resume. In three Opus sessions with the
+  sentence, no summary named the mod. In three without it, all did.
+
+**Why the model states that the person asked.** People ask in their own words, or give a
+standing rule such as "compact at a clean point to save usage". Only the model can read
+that. The mod knows the rest by itself, so nothing else rests on the model's word.
+
+**When a proposal goes.** `withdraw` drops it, and takes its line out of the prompt box:
+
+| What happened | How the mod notices |
+|---|---|
+| A compaction ran | `session.compact` |
+| `/clear`, or `/resume` in the same process | `session.end` |
+| A rewind to before the proposal | The conversation no longer holds the tool call that stored it (`isGone`). |
+| The context shrank, or its limit grew, as with a larger model | It is far under the first nudge (`standingOf`). A proposal that the person asked for stays. |
+
+`liveProposal` checks the conversation where a turn starts or has ended, because a
+conversation loses a part of itself only between turns. A rewind raises no event on 2.1.325.
+It puts the rewound message in the prompt box, and that `prompt.change` makes the mod look.
+
+**A nudge goes the same way.** `toldAt` holds the tool call or the prompt that carried it. When
+the conversation has lost it, it can come again (`isNudgeGone`). `$.session.messages()` lists a
+typed prompt and a report with their text, and not a message that was queued and went into a
+running turn (seen on 2.1.358). So a nudge also counts as held once the context has grown. When a setting or the limit moves its place, the model still reads the old
+note, so the mod tells it what holds now: the weaker nudge, or `NUDGE_IS_OFF`.
+
+**The line in the prompt box belongs to the proposal.**
+
+- **The mod knows its own line again** by the box's text right after the fill
+  (`FilledLine`). A line that the person changed is theirs, and stays.
+- **A renewed proposal changes the line.** Before, the old line stayed in the box, and in all
+  five real cases the person submitted the oldest instructions.
+- **A `/compact` that waits in the queue can hold an older line.** It gets the newest
+  instructions. When its proposal is gone, it does not run, and says why: it would compact
+  a second time, by instructions that are used up. An automatic compaction always runs.
+
+**A proposal is offered once for each nudge and each request** (`isRenewal`). In between, a
+new one takes its place without a word to the person: they have the offer already.
+
+With `unattended` on, an offer to the person does not hold up the compaction
+(`isToHandOver`): the end of the next turn compacts, also when the compaction failed. One
+that the person cancelled is theirs to start. The two are told apart by the words of Claude
+Code's error (`isCancelled`), which the test kit does not pass on: check a cancel in a real
+session.
+
+**With nobody at the prompt nothing is handed over.** In a `claude -p` run, or under an SDK
+host that draws nothing (`isAlone`), the end of a turn can end the run. So the model is asked
+to store its instructions and to keep working, as a subagent is, and the automatic compaction
+uses them. With auto-compaction off it is asked for nothing.
+
+**The hand-over waits until the session is at rest** (`REST_MS`), with no turn and no
+compaction running. A message that the person
+queued starts its turn about 20 ms after the last one ended. Without the wait the line landed
+in the prompt box between two of their messages. After a turn that the person stopped, the
+box stays theirs: only the row above the prompt shows.
+
 ## The length of a proposal
 
 The tool's description tells the model to aim for 3,000 characters. The tool takes up to
@@ -149,7 +224,8 @@ The tool's description tells the model to aim for 3,000 characters. The tool tak
    the row above the prompt. No model turn runs. This holds with `unattended` on too: the
    person is at the prompt.
 2. **Otherwise the model is asked.** The hook submits the text of `nowText` with
-   `$.prompt.submit`, before it returns. When the model's turn ends, `turn.complete` hands
+   `$.prompt.submit`, before it returns. In the turn that starts with that text
+   (`isNowTurn`), the tool takes a proposal at any size of the context. When the model's turn ends, `turn.complete` hands
    the proposal over as after a nudge: to the prompt box, or with `unattended` on, to a
    compaction.
 
@@ -176,10 +252,9 @@ How Claude Code takes that prompt:
   submitted: the debug log shows it nested in the command's dispatch. The prompt says what
   the model needs, so the hook adds no nudge and no reminder. The prompt that resumes the
   work after an unattended compaction is the mod's own too, and gets no notes either.
-- **A proposal whose state is gone is never offered.** When the context holds less than half
-  of what it held at the proposal (`isGone`), it was compacted, cleared or rewound since.
-  `now` then drops the proposal and asks Claude, as `sense` drops it at a tool call or a
-  prompt.
+- **A proposal whose state is gone is never offered.** `now` drops it and asks Claude.
+  [When a proposal is taken, and when it goes](#when-a-proposal-is-taken-and-when-it-goes)
+  says how the mod knows.
 
 What checks it:
 
@@ -400,14 +475,22 @@ fields. `project settings` opens it with this project chosen.
 |---|---|
 | `session.start` | Registers the command and the tool, checks the floor, runs the start check, shows the start line. |
 | `tool.call` | Reads the context after each tool, and adds a nudge to the result. Notes the background tasks that tools start. After a subagent's tool, reads the subagent's context and sends it the request for its instructions. Stores a proposal: the main conversation's, or a subagent's under its id. |
-| `prompt.submit` | Does the same at a prompt, and reminds the model while a proposal waits. A prompt that the mod sent itself gets no notes. Forgets a background task when its notification says it ended. |
+| `prompt.submit` | Does the same at a prompt, and reminds the model while a proposal waits and an automatic compaction is near. A prompt that the mod sent itself gets no notes. Forgets a background task when its notification says it ended. |
 | `prompt.autocomplete` | Adds typeahead rows for the words after `/compact-warning`. Passes every other draft on at once. |
-| `turn.complete` | Hands the proposal over: fills the prompt box, or compacts when `unattended` is on. At the end of a subagent's run, forgets what it held for that subagent. |
-| `session.compact` | Passes the proposal on when you typed no instructions, and a subagent's proposal to that subagent's compaction. Refuses a summary computed ahead of time. Clears the state afterwards. |
-| `session.end` | Clears the state on `/clear`. |
+| `prompt.change` | After a rewind, drops a proposal whose state is gone. |
+| `turn.start` | Notes that a turn runs, so that the hand-over waits. |
+| `turn.complete` | Once the session is at rest, hands the proposal over: fills the prompt box, or compacts when `unattended` is on. At the end of a subagent's run, forgets what it held for that subagent. |
+| `session.compact` | Passes the proposal on when you typed no instructions, and a subagent's proposal to that subagent's compaction. Tells the summary that the mod's notes are over. Refuses a summary computed ahead of time, and a `/compact` with a line that is used up. Clears the state afterwards. The mod's own compaction does not pass this hook: `compactUnattended` does the same. |
+| `session.end` | Clears the state on `/clear` and `/resume`. |
 | `session.measure` | Redraws the status line. |
 | `command.run` | Answers `/compact-warning`: the report, a change to a setting of the machine or of the project, `now`, the help list, or `settings`, which opens the settings pane. For `now` it offers a fresh proposal at once, or asks the model for one. A refusal answers with the help list. |
 | `ui.render` | Draws the start line, the "Ready to compact" row, and the settings pane. |
+
+A failure stands in the status line and the report until the same work succeeds again
+(`errors`, by place).
+
+The mod keeps the auto-compaction point for five minutes at most. It reads it afresh at each
+prompt, because the person can have changed the model or a setting, and before a nudge.
 
 Every hook passes its event on unchanged when the mod's own work fails. The settings pane has
 no event to pass on: there the failure draws one line that names it.
@@ -455,6 +538,9 @@ and passes them on when the compaction comes.
 - **The text hides nothing.** It says who sends it and points at the tool's description,
   which says the same. An earlier wording asked the subagent to leave the request out of
   its report, and a subagent refused it for that.
+- **A proposal that comes before the request is refused.** It would be taken for the answer
+  to the request, the subagent would not be asked again, and its compaction would use old
+  instructions.
 - **A subagent that reads on gets one reminder,** after its next tool call
   (`MAX_SUBAGENT_ASKS`). After a compaction the count starts over, for the time the
   context fills again.
@@ -469,6 +555,10 @@ and passes them on when the compaction comes.
   instructions, and cannot move it to a breakpoint. The section above says why.
 - **Work that is still running.** The mod never waits for a subagent or a background task.
   Its report can arrive after the compaction, so the instructions must cover it.
+- **An idle session is compacted without instructions.** Claude Code also compacts a long
+  conversation that has been idle for about an hour, at any size (`idleCompaction` in its
+  settings). Below the first nudge the mod has asked the model for nothing by then. Of 13
+  automatic compactions in one person's sessions, 11 were of this kind.
 - **Slower compaction.** Claude Code can compute a summary ahead of time. Such a summary
   cannot follow later instructions, so the mod refuses it, for the main conversation and
   for subagents. A compaction then writes its summary when it runs.
