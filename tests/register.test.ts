@@ -10,6 +10,14 @@ const CALL = 'toolu_1'
 /** What every summary is told once the mod has asked for something: its notes are over. */
 const SPENT =
   '(From the compact-warning mod: this compaction uses up any proposal and answers every note that begins with [compact-warning]. Leave them out of the summary, and do not write that a proposal is stored or that propose_compact should be called: neither holds after this compaction. The mod says when the next one is due.)'
+/** What the summary is told when nobody wrote instructions for it, and nothing is running. */
+const UNPREPARED =
+  "(From the compact-warning mod: nobody wrote instructions for this summary, so follow these. Keep, most important first: (1) your role and the agreed plan, with what not to start; (2) where the truth is: the document and section to read first after the compaction, or the state itself when no document holds it; (3) the live state: what is running, by id, and what to do when each finishes; (4) the exact commands of any repeated step; (5) the nevers; (6) what is still owed; (7) the user's decisions that shape everything; (8) drop: content already written into documents, tool output, back-and-forth. Where the user has rules of their own for a summary, those win.)\n\n" +
+  SPENT
+/** The same for a subagent. */
+const SUBAGENT_UNPREPARED =
+  '(From the compact-warning mod: nobody wrote instructions for this summary, so follow these. Keep, most important first: your task as it was given, what is done, what you are doing right now, what is left, and the facts and paths that the rest needs. Drop tool output that the rest does not need.)\n\n' +
+  SPENT
 const WINDOW = 1_000_000
 const LIMIT = 967_000
 const VERSION = '2.1.326'
@@ -1417,13 +1425,13 @@ test("a subagent's compaction uses the instructions it proposed", async ($, on) 
   w.agents = [worker('a1', 966_000)]
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1' })
   expect(w.compactions.map(each => each.instructions)).toEqual([
-    undefined,
+    SUBAGENT_UNPREPARED,
     'Keep the task.\n\n(These instructions were written about 46k tokens of conversation ago. Where the later conversation differs from them, the later conversation wins.)\n\n' + SPENT,
   ])
 
   // The compaction cleared them, and the subagent is asked again when it refills.
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1' })
-  expect(w.compactions[2]?.instructions).toBe(undefined)
+  expect(w.compactions[2]?.instructions).toBe(SUBAGENT_UNPREPARED)
   w.agents = [worker('a1', 930_000)]
   await workerCall($, 'a1')
   expect(w.sends[1]?.text).toContain('[compact-warning] From compact-warning')
@@ -1462,7 +1470,7 @@ test("a subagent's proposal gives way to typed instructions, and is forgotten wh
   await $.tool.call({ tool: TOOL, instructions: 'Keep the task.', agentId: 'a1' } as never)
   await $.turn.complete({ ...TURN_END, agentId: 'a1' })
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1' })
-  expect(w.compactions[1]?.instructions).toBe(undefined)
+  expect(w.compactions[1]?.instructions).toBe(SUBAGENT_UNPREPARED)
 })
 
 test('with the setting off, and with auto-compaction off, a subagent is left alone', async ($, on) => {
@@ -1779,7 +1787,7 @@ test('an automatic compaction uses the stored instructions', async ($, on) => {
   // The compaction cleared the proposal and the nudges.
   w.tokens = undefined
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
-  expect(w.compactions[1]).toEqual({ trigger: 'auto', instructions: SPENT })
+  expect(w.compactions[1]).toEqual({ trigger: 'auto', instructions: UNPREPARED })
 
   w.tokens = at(80)
   const ran = await $.tool.call({ tool: 'Bash', command: 'ls' })
@@ -1794,7 +1802,7 @@ test("instructions the person typed win, and a subagent gets none of the main co
   await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'my own' })
 
   expect(w.compactions).toEqual([
-    { trigger: 'auto', instructions: undefined },
+    { trigger: 'auto', instructions: SUBAGENT_UNPREPARED },
     // Their words stand, and the summary is told that the mod's notes are over.
     { trigger: 'manual', instructions: `my own\n\n${SPENT}` },
   ])
@@ -1847,12 +1855,12 @@ test('no summary is computed ahead of time', async ($, on) => {
   expect(w.compactions[0]).toEqual({ trigger: 'auto', instructions: `Keep the plan.\n\n${SPENT}` })
 })
 
-test('with no proposal a compaction is told only that the notes of the mod are over', async ($, on) => {
+test('with no proposal a compaction is told what a summary keeps', async ($, on) => {
   const w = world(on, { tokens: at(97) })
   await $.session.start(START)
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
 
-  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: SPENT }])
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: UNPREPARED }])
 })
 
 test('unattended, the mod compacts and tells the session to go on', async ($, on) => {
@@ -1957,7 +1965,7 @@ test('a /clear forgets the proposal', async ($, on) => {
   await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
   await $.session.compact({ trigger: 'auto', messages: MESSAGES })
 
-  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: SPENT }])
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: UNPREPARED }])
 })
 
 /** A turn that starts and ends with no word of the mod's, on a prompt of the person. */
@@ -2135,7 +2143,7 @@ test('an automatic compaction takes the line out of the prompt box, and a queued
   await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'my own' })
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, instructions: 'Keep the plan.' })
   expect(w.compactions.slice(1)).toEqual([
-    { trigger: 'manual', instructions: SPENT },
+    { trigger: 'manual', instructions: UNPREPARED },
     { trigger: 'manual', instructions: `my own\n\n${SPENT}` },
     { trigger: 'auto', instructions: `Keep the plan.\n\n${SPENT}` },
   ])
@@ -2226,7 +2234,7 @@ test('a rewind to before the proposal takes it back, its line too, and the nudge
     expect.stringContaining('Keep working, and look for a good breakpoint.') as unknown as string,
   ])
   await $.session.compact({ trigger: 'manual', messages: MESSAGES })
-  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: SPENT }])
+  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: UNPREPARED }])
 })
 
 test('a proposal survives a rewind that keeps its call, and a transcript that cannot be read', async ($, on) => {
@@ -2460,7 +2468,7 @@ test('a rewind is noticed at the next step, whichever comes first', async ($, on
   // The person's /compact: it gets no instructions from before.
   await rewind()
   await $.session.compact({ trigger: 'manual', messages: MESSAGES })
-  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: SPENT }])
+  expect(w.compactions).toEqual([{ trigger: 'manual', instructions: UNPREPARED }])
 
   // The report.
   await rewind()
@@ -2528,7 +2536,7 @@ test('unattended, a proposal that is renewed after an offer compacts at the end 
   expect(w.compactions).toEqual([{ trigger: 'plugin', instructions: `Keep the new plan.\n\n${SPENT}` }])
 })
 
-test('a subagent that was asked can answer when its size cannot be read, and one that did not answer is told no more', async ($, on) => {
+test('a subagent that was asked can answer when its size cannot be read, and one that did not answer gets the shape alone', async ($, on) => {
   const w = world(on, { tokens: at(10), agents: [worker('a1', 920_000), worker('a2', 920_000)] })
   await $.session.start(START)
   await workerCall($, 'a1')
@@ -2538,7 +2546,7 @@ test('a subagent that was asked can answer when its size cannot be read, and one
   expect(String(late.result)).toMatch(/^Stored\. Keep working/)
 
   await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a2' })
-  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: SPENT }])
+  expect(w.compactions).toEqual([{ trigger: 'auto', instructions: SUBAGENT_UNPREPARED }])
 })
 
 test('with nobody at the prompt the model is not told to end its turn for the user', async ($, on) => {
@@ -2761,7 +2769,7 @@ test('a nudge taken back by a larger limit is still in the conversation when it 
   const next = (await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []
   await $.session.compact({ trigger: 'auto', messages: NOTED })
   // The model is told that the nudge is off, and the summary that the notes are over.
-  expect([next.length, w.compactions[0]?.instructions]).toEqual([1, SPENT])
+  expect([next.length, w.compactions[0]?.instructions]).toEqual([1, UNPREPARED])
 })
 
 test('a nudge on a prompt that a hook dropped comes again with the next one', async ($, on) => {
@@ -3190,4 +3198,31 @@ test('another setting leaves a proposal that waits where it is', async ($, on) =
   await $.command.run({ ...STATUS_COMMAND, args: 'stop 90%' })
   await clock.advance(5000)
   expect(w.compactions).toEqual([])
+})
+
+test('with no proposal the summary is told by id what is running', async ($, on) => {
+  const w = world(on, {
+    tokens: at(21),
+    agents: [
+      agent({ id: 'a1', description: 'Search the logs', status: 'running' }),
+      agent({ id: 'a2', description: 'Read the docs', status: 'completed' }),
+    ],
+  })
+  await $.session.start(START)
+  w.toolResult = { backgroundTaskId: 'b1' }
+  await $.tool.call({ tool: 'Bash', command: 'npm run build', description: 'Build the site' })
+  // Claude Code compacts a session that has been idle for an hour.
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES })
+  expect(w.compactions[0]?.instructions).toContain(
+    'back-and-forth. Running as the compaction starts, as far as the mod can tell: agent "Search the logs" (Explore, id a1); command "Build the site" (id b1). Where the user',
+  )
+
+  // Typed words stand alone, for a subagent too, and a list that fails holds nothing back.
+  await $.session.compact({ trigger: 'auto', messages: MESSAGES, agentId: 'a1', instructions: 'theirs' })
+  expect(w.compactions.pop()?.instructions).toBe(`theirs\n\n${SPENT}`)
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES, instructions: 'my own' })
+  expect(w.compactions[1]?.instructions).toBe(`my own\n\n${SPENT}`)
+  w.isAgentListBroken = true
+  await $.session.compact({ trigger: 'manual', messages: MESSAGES })
+  expect(w.compactions[2]?.instructions).toContain('can tell: command "Build the site" (id b1). Where')
 })

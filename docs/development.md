@@ -224,6 +224,25 @@ Turning `unattended` on hands over a proposal that already waits, once the sessi
 rest: who turns it on is about to leave. An unattended compaction that fails is tried again
 every minute, five times at most (`RETRY_MS`, `MAX_TRIES`).
 
+## A compaction with no proposal
+
+Claude Code also compacts a long conversation that has been idle for about an hour, at any
+size (`idleCompaction` in its settings; `false` turns it off). Below the first nudge the mod has
+asked the model for nothing by then. Of 13 automatic compactions in one person's sessions, 11
+were of this kind. A person can also run `/compact` alone at any time.
+
+- **The summary then gets the shape that the model would have been asked for**
+  (`unpreparedText`, `SESSION_KEEPS`): the role and plan, where the state stands, what is
+  running, and so on. The tool's description uses the same words. A subagent that did not
+  answer gets its own shape (`SUBAGENT_UNPREPARED`).
+- **What is running is named by id,** from Claude Code's list of agents and the mod's own list
+  of background tasks. The mod knows them for sure, and a summary easily loses an id.
+- **Typed instructions stand alone.** So does a proposal.
+- **What it changes, measured:** three Opus sessions each, about 60k tokens long, with ten
+  planted facts and a bare `/compact`. Both ways every fact survived. With the instructions
+  all three summaries named the document to read first, and without them none did. They were
+  also about a sixth shorter. Longer sessions were not measured.
+
 ## The length of a proposal
 
 The tool's description tells the model to aim for 3,000 characters. The tool takes up to
@@ -578,10 +597,6 @@ and passes them on when the compaction comes.
   instructions, and cannot move it to a breakpoint. The section above says why.
 - **Work that is still running.** The mod never waits for a subagent or a background task.
   Its report can arrive after the compaction, so the instructions must cover it.
-- **An idle session is compacted without instructions.** Claude Code also compacts a long
-  conversation that has been idle for about an hour, at any size (`idleCompaction` in its
-  settings). Below the first nudge the mod has asked the model for nothing by then. Of 13
-  automatic compactions in one person's sessions, 11 were of this kind.
 - **Slower compaction.** Claude Code can compute a summary ahead of time. Such a summary
   cannot follow later instructions, so the mod refuses it, for the main conversation and
   for subagents. A compaction then writes its summary when it runs.

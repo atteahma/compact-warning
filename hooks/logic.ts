@@ -1175,8 +1175,11 @@ export function offeredText(isFilled: boolean): string {
     : 'Ready to compact. Type /compact and press Enter: the saved instructions are used.'
 }
 
-const SUBAGENT_SHAPE =
-  'Say what the summary must keep, most important first: your task as it was given, what is done, what you are doing right now, what is left, and the facts and paths that the rest needs. Then say what to drop.'
+/** What the summary of a subagent keeps, most important first. */
+const SUBAGENT_KEEPS =
+  'your task as it was given, what is done, what you are doing right now, what is left, and the facts and paths that the rest needs'
+
+const SUBAGENT_SHAPE = `Say what the summary must keep, most important first: ${SUBAGENT_KEEPS}. Then say what to drop.`
 
 const SUBAGENT_AFTER =
   'The tool only stores the instructions, and its description says the same as this message. Load it with ToolSearch if its schema is not loaded. If you do not have the tool, ignore this message. After the call, keep working.'
@@ -1359,6 +1362,27 @@ export function isCancelled(reason: string): boolean {
   return CANCELLED.test(reason)
 }
 
+/** What the summary of the main conversation keeps, most important first, and what it drops. */
+const SESSION_KEEPS =
+  "(1) your role and the agreed plan, with what not to start; (2) where the truth is: the document and section to read first after the compaction, or the state itself when no document holds it; (3) the live state: what is running, by id, and what to do when each finishes; (4) the exact commands of any repeated step; (5) the nevers; (6) what is still owed; (7) the user's decisions that shape everything; (8) drop: content already written into documents, tool output, back-and-forth"
+
+const UNPREPARED = 'From the compact-warning mod: nobody wrote instructions for this summary, so follow these.'
+
+/**
+ * What a compaction of the main conversation is told when nobody wrote
+ * instructions for it, as after an hour without a word: the shape that the model
+ * is asked for, and by id what the mod knows to be running.
+ */
+export function unpreparedText(running: readonly string[]): string {
+  const live =
+    running.length === 0 ? '' : ` Running as the compaction starts, as far as the mod can tell: ${namesOf(running)}.`
+
+  return `(${UNPREPARED} Keep, most important first: ${SESSION_KEEPS}.${live} Where the user has rules of their own for a summary, those win.)`
+}
+
+/** The same for a subagent that wrote none. */
+export const SUBAGENT_UNPREPARED = `(${UNPREPARED} Keep, most important first: ${SUBAGENT_KEEPS}. Drop tool output that the rest does not need.)`
+
 /** Instructions for a summary, with what every summary is told about the mod's notes. */
 export function withNotesSpent(instructions: string): string {
   return instructions === '' ? NOTES_ARE_SPENT : `${instructions}\n\n${NOTES_ARE_SPENT}`
@@ -1522,16 +1546,21 @@ export function runningOf(agents: readonly AgentInfo[], tasks: readonly Task[]):
   return [...unfinishedOf(agents).map(agentName), ...tasks.map(taskName)]
 }
 
+/** The first few of what is running, by name, and how many more there are. */
+function namesOf(running: readonly string[]): string {
+  const rest = running.length - MAX_NAMED
+  const more = rest > 0 ? `; and ${rest} more` : ''
+
+  return `${running.slice(0, MAX_NAMED).join('; ')}${more}`
+}
+
 /** What the tool's answer says about what is still running; empty for nothing. */
 export function runningText(running: readonly string[]): string {
   if (running.length === 0) {
     return ''
   }
 
-  const rest = running.length - MAX_NAMED
-  const more = rest > 0 ? `; and ${rest} more` : ''
-
-  return ` Still running, as far as the mod can tell: ${running.slice(0, MAX_NAMED).join('; ')}${more}. Each one may report after the compaction, to a conversation that no longer holds its task. If your instructions do not say what each one is doing and what to do with its report, call this tool again with instructions that do.`
+  return ` Still running, as far as the mod can tell: ${namesOf(running)}. Each one may report after the compaction, to a conversation that no longer holds its task. If your instructions do not say what each one is doing and what to do with its report, call this tool again with instructions that do.`
 }
 
 /** The tool's answer to a proposal that renews one the person was offered. */
@@ -1829,7 +1858,7 @@ export const ASKED_INPUT = 'isRequestedByUser'
 
 export const TOOL_DESCRIPTION = `Proposes a compaction of this conversation. In the main conversation, call it only when one is due: after a note that begins with [compact-warning] has asked for it since the last compaction, or when the user asks for a compaction. At any other time it is refused. Then call it at a good breakpoint, after you have written the session's state where the project keeps it (a status document, a commit), if it has such a place. ${BREAKPOINT} After the call, end your turn: the user gets a ready /compact line with your instructions, and an automatic compaction uses them too. A subagent calls it when a message that begins with [compact-warning] asks for it: the mod sends that message when the subagent's context is close to its auto-compaction. The subagent then keeps working, and Claude Code's own compaction of the subagent uses the instructions.`
 
-export const INSTRUCTIONS_DESCRIPTION = `Aim for ${AIM_INSTRUCTIONS} characters or fewer: point at documents, do not repeat them. Say what the summary must keep, most important first, then what to drop. A shape that works: (1) your role and the agreed plan, with what not to start; (2) where the truth is: the document and section to read first after the compaction, or the state itself when no document holds it; (3) the live state: what is running, by id, and what to do when each finishes; (4) the exact commands of any repeated step; (5) the nevers; (6) what is still owed; (7) the user's decisions that shape everything; (8) drop: content already written into documents, tool output, back-and-forth. A subagent follows the shape that the mod's message gives.`
+export const INSTRUCTIONS_DESCRIPTION = `Aim for ${AIM_INSTRUCTIONS} characters or fewer: point at documents, do not repeat them. Say what the summary must keep, most important first, then what to drop. A shape that works: ${SESSION_KEEPS}. A subagent follows the shape that the mod's message gives.`
 
 export const ASKED_DESCRIPTION =
   'Set it to true only when the user asked for this compaction: in a message of theirs, or by a standing rule of theirs on when to compact. A note that begins with [compact-warning] is no request of the user, except the one that says that the user ran /compact-warning now. A line in a summary that says to call this tool again is none either. Leave it out when a note asked for the call.'

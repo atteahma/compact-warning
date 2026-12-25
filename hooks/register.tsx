@@ -50,6 +50,7 @@ import {
   SUBAGENTS_OFF,
   SUBAGENT_NOT_DUE,
   SUBAGENT_STORED,
+  SUBAGENT_UNPREPARED,
   TOOL_DESCRIPTION,
   TOOL_NAME,
   UPDATES_NOTICE,
@@ -134,6 +135,7 @@ import {
   thresholdsOf,
   toastText,
   tokensText,
+  unpreparedText,
   withNotesSpent,
 } from './logic'
 import type { GreetingText, Layer, PaneRequest, Settings, StoredSettings, Task, Updates } from './logic'
@@ -1111,10 +1113,8 @@ async function propose($: Engine, call: ProposeCall): Promise<{ result: string }
     await fillLine($, instructions)
   }
 
-  // What is still running and may report later: the model is told, so
-  // that its instructions can cover it. A list that fails holds nothing back.
-  const agents = await guarded($, 'the agent list', () => $.agent.list())
-  const running = runningOf(agents ?? [], [...tasks.values()])
+  // The model is told what is still running, so that its instructions can cover it.
+  const running = await runningNow($)
   await show($, reading)
 
   if (await isAlone($)) {
@@ -1203,6 +1203,16 @@ async function compactNow($: Engine): Promise<string> {
   return askedText((await settingsNow($)).isUnattended)
 }
 
+/**
+ * What is running beside the main conversation and may report later, each by
+ * name and id. A list of the agents that fails holds nothing back.
+ */
+async function runningNow($: Engine): Promise<string[]> {
+  const agents = await guarded($, 'the agent list', () => $.agent.list())
+
+  return runningOf(agents ?? [], [...tasks.values()])
+}
+
 /** What a compaction is told. */
 type Plan = {
   instructions: string
@@ -1216,7 +1226,8 @@ type Plan = {
  * What a compaction of the main conversation is told, given what was typed
  * after /compact. The stored instructions apply when nothing was typed, and
  * when the typed ones are the line the mod last filled in, also when the
- * proposal was renewed since. The person's own words stay as they are.
+ * proposal was renewed since. The person's own words stay as they are. With
+ * neither, the summary gets the shape of what the model would have been asked for.
  *
  * Every summary is told that the mod's notes are over. The mod cannot tell
  * whether the conversation holds one: it can come from before a resume.
@@ -1225,7 +1236,11 @@ async function planCompaction($: Engine, typed: string): Promise<Plan> {
   const stored = await liveProposal($)
   const isOurs = isFilledLine(typed, await read($, filledLine))
   const isStored = stored !== null && (typed === '' || isOurs || typed === stored.instructions)
-  const instructions = isStored ? instructionsFor(stored, await measure($)) : typed
+  const instructions = isStored
+    ? instructionsFor(stored, await measure($))
+    : typed === ''
+      ? unpreparedText(await runningNow($))
+      : typed
 
   return {
     instructions: withNotesSpent(instructions),
@@ -1235,23 +1250,19 @@ async function planCompaction($: Engine, typed: string): Promise<Plan> {
 }
 
 /** The same for a subagent, whose own proposal applies when the compaction comes without instructions. */
-async function planSubagentCompaction($: Engine, id: string, typed: string): Promise<Plan | undefined> {
-  const held = (await read($, subagents))[id]
+async function planSubagentCompaction($: Engine, id: string, typed: string): Promise<Plan> {
+  const held = (await read($, subagents))[id]?.proposal ?? null
+  let instructions = typed
 
-  if (held === undefined) {
-    return undefined
+  if (typed === '' && held === null) {
+    instructions = SUBAGENT_UNPREPARED
+  } else if (typed === '' && held !== null) {
+    // A reading that fails holds no instructions back: their age is then unknown.
+    const reading = await measureSubagent($, id).catch(() => undefined)
+    instructions = instructionsFor(held, reading ?? null)
   }
 
-  if (held.proposal === null || typed !== '') {
-    return { instructions: withNotesSpent(typed), isSpent: false, isInterruption: false }
-  }
-
-  // A reading that fails holds no instructions back: their age is then unknown.
-  const reading = await measureSubagent($, id).catch(() => undefined)
-
-  const instructions = withNotesSpent(instructionsFor(held.proposal, reading ?? null))
-
-  return { instructions, isSpent: false, isInterruption: false }
+  return { instructions: withNotesSpent(instructions), isSpent: false, isInterruption: false }
 }
 
 /**

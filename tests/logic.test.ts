@@ -105,6 +105,7 @@ import {
   toastText,
   tokensText,
   unfinishedOf,
+  unpreparedText,
   updateCommand,
   updatesText,
   withNotesSpent,
@@ -1460,4 +1461,15 @@ test('a compaction that the person stopped is told from one that failed', () => 
   expect(isCancelled('compact-warning: $.session.compact: Compaction canceled.')).toBe(true)
   expect(isCancelled('API Error: Connection error.')).toBe(false)
   expect(isCancelled('')).toBe(false)
+})
+
+test('a summary with no instructions keeps what the model is asked to say, from the same words', () => {
+  const shape = /\(1\) your role and the agreed plan, .* \(8\) drop: content already written into documents, tool output, back-and-forth\./
+  const asked = shape.exec(INSTRUCTIONS_DESCRIPTION)?.[0] ?? 'no shape'
+
+  expect(unpreparedText([])).toContain(asked)
+  expect(unpreparedText([])).not.toContain('Running as')
+
+  const many = Array.from({ length: MAX_NAMED + 2 }, (_, i) => `monitor (id m${i})`)
+  expect(unpreparedText(many)).toContain(`monitor (id m${MAX_NAMED - 1}); and 2 more. Where the user`)
 })

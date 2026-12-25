@@ -42,6 +42,7 @@ auto-compaction fires, 967k on a 1M window.
 | The turn ends | `/compact <instructions>` is in your prompt box. Press Enter. |
 | The compaction is done | The mod tells Claude to go on with its work. |
 | Claude Code compacts by itself first | That compaction uses the same instructions. |
+| There is no proposal yet, as when Claude Code compacts a session you left for an hour | The mod tells the summary what to keep: the plan, what is running by id, your decisions, what is still owed. |
 
 A good breakpoint: verified work is committed, no command is half-run, and no subagent or
 background task is about to report.

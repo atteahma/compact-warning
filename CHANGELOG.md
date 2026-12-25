@@ -4,6 +4,17 @@ Each release names the Claude Code versions it was checked on. Claude Code ships
 daily, so a release can stop working on a later version. The daily check in this repository
 shows when that happens.
 
+## 0.9.0
+
+Checked on Claude Code 2.1.358. The tests also pass on 2.1.325, the oldest version it runs
+on.
+
+- **A compaction without a proposal gets instructions too.** Claude Code compacts a session
+  that was idle for about an hour, at any size and often before the first nudge. The mod now
+  tells every such summary what to keep: the plan, where the state stands, the decisions and
+  what is still owed. It names the agents and background tasks that are running, by id. The
+  same holds when you run `/compact` alone, and for a subagent that wrote no instructions.
+
 ## 0.8.0
 
 Checked on Claude Code 2.1.358. The tests also pass on 2.1.325, the oldest version it runs
